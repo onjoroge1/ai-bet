@@ -22,7 +22,7 @@ laptop run exactly the same code:
   snapbet-pipeline prop-results       # every prop line graded (no-vig over/under, best prices, result) + calibration
   snapbet-pipeline boxscores [--from D --to D]  # ESPN player box scores (free); default: last 2 ET days
   snapbet-pipeline kalshi-props [--from D]    # Kalshi player props (public, free); --from: backfill settled ones + hourly candles
-  snapbet-pipeline kalshi-combos [--from D]   # settled NBA/NFL Kalshi combos that traded: legs, last price, result, leg prices
+  snapbet-pipeline kalshi-combos [--from D]   # NBA/NFL Kalshi combos traded before games (sampled from the trade feed): legs, price paid, result, leg prices
   snapbet-pipeline leg-pairs                  # fit how legs move together, score stored combos, save a report
   snapbet-pipeline prop-analysis [--backtest] [--from D] [--to D]
                                       # prop estimates + priced lines (live); --backtest: walk-forward past games,
@@ -181,7 +181,7 @@ def cmd_prop_flags(conn, s: Settings, args) -> Dict:
 
 def cmd_kalshi_combos(conn, s: Settings, args) -> Dict:
     since = datetime.fromisoformat(args.date_from).replace(tzinfo=timezone.utc) if args.date_from else None
-    return kalshi_combos.collect(conn, since=since)
+    return {**kalshi_combos.collect_trades(conn, since=since), "settle": kalshi_combos.settle(conn)}
 
 
 def cmd_kalshi_props(conn, s: Settings, args) -> Dict:
@@ -300,7 +300,7 @@ def cmd_run(conn, s: Settings, args) -> Dict:
     # prop analysis (research): Kalshi settlements, prop settlement, live estimates; once a day the
     # walk-forward backtest and evaluation report
     for name, fn in (("kalshi_settle", lambda: kalshi_props.settle(conn)),
-                     ("kalshi_combos", lambda: kalshi_combos.collect(conn)),
+                     ("kalshi_combos", lambda: {**kalshi_combos.collect_trades(conn), "settle": kalshi_combos.settle(conn)}),
                      ("prop_actuals", lambda: prop_records.refresh_actuals(conn)),
                      ("prop_analysis", lambda: {**prop_analysis.live(conn), **prop_analysis.settle_live(conn)})):
         try:

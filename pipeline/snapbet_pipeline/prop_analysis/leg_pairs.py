@@ -279,14 +279,14 @@ def combo_eval(conn) -> Dict:
     Only combos created BEFORE their first game started are a fair test: during a game our hourly leg quotes
     are stale and the last trade already knows part of the result."""
     d = pd.read_sql("""
-        SELECT c.last_price::float AS price, c.leg_mid_product::float AS product, c.pair_prob::float AS pair,
-               c.result, c.n_games, c.repeat_player_legs, c.close_time, c.created_time,
+        SELECT COALESCE(c.trade_price, c.last_price)::float AS price, c.leg_mid_product::float AS product, c.pair_prob::float AS pair,
+               c.result, c.n_games, c.repeat_player_legs, c.close_time, COALESCE(c.trade_time, c.created_time) AS created_time,
                (SELECT min(f.commence_time) FROM unnest(c.legs) l
                   JOIN multisport_kalshi_markets k ON k.ticker = split_part(l, '|', 1)
                   JOIN multisport_fixtures f ON f.event_id = k.event_id) AS first_tip
           FROM multisport_kalshi_combos c
          WHERE c.pair_prob IS NOT NULL AND c.leg_mid_product IS NOT NULL AND c.result IN ('yes', 'no')
-           AND c.last_price > 0 AND c.last_price < 1""", conn)
+           AND COALESCE(c.trade_price, c.last_price) > 0 AND COALESCE(c.trade_price, c.last_price) < 1""", conn)
     if d.empty:
         return {"combos": 0}
     d["y"] = (d["result"] == "yes").astype(float)
@@ -304,7 +304,7 @@ def combo_eval(conn) -> Dict:
             "by_when": [block(k, g) for k, g in d.groupby("when")],
             "before_by_group": [block(k, g) for k, g in before.groupby("group")],
             "paper_pair": _paper(before, "pair"), "paper_product": _paper(before, "product"),
-            "note": "paper_* buy, at the last traded price, combos created before the games that the estimate puts "
+            "note": "price is the sampled trade when there is one, else the last trade; paper_* buy, at that price, combos created before the games that the estimate puts "
                     "10% above that price; lower brier / logloss is better"}
 
 
@@ -313,8 +313,9 @@ def combo_eval(conn) -> Dict:
 def score_combos(conn, obs: pd.DataFrame, batch: int = 2000) -> Dict:
     """Fill pair_prob for combos that have every leg priced, fitting only on games finished before each."""
     with conn.cursor() as cur:
-        cur.execute("""SELECT ticker, legs, created_time FROM multisport_kalshi_combos
-                        WHERE pair_fit_through IS NULL AND leg_mid_product IS NOT NULL AND created_time IS NOT NULL""")
+        cur.execute("""SELECT ticker, legs, COALESCE(trade_time, created_time) FROM multisport_kalshi_combos
+                        WHERE pair_fit_through IS NULL AND leg_mid_product IS NOT NULL
+                          AND COALESCE(trade_time, created_time) IS NOT NULL""")
         rows = [{"ticker": t, "legs": legs, "created_time": c} for t, legs, c in cur.fetchall()]
     out = {"combos": len(rows), "priced": 0}
     by_day: Dict[datetime, List[Dict]] = {}
