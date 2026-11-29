@@ -6,49 +6,49 @@
   "anchor_rounds": 0,
   "fold_rounds": [
     0,
-    0,
+    200,
     0,
     0,
     0
   ],
   "inner_cv_logloss_sum": {
-    "0": 193.6379,
-    "10": 193.7243,
-    "25": 194.2066,
-    "50": 194.8846,
-    "100": 196.0215,
-    "200": 197.9634
+    "0": 202.9111,
+    "10": 203.194,
+    "25": 204.2068,
+    "50": 204.825,
+    "100": 206.7416,
+    "200": 209.607
   },
   "sport_key": "americanfootball_nfl",
   "features_version": "v3.2",
-  "trained_at": "2026-11-22T17:15:29.547410+00:00",
+  "trained_at": "2026-11-29T18:02:39.955889+00:00",
   "train_reason": "model is 7d old",
-  "n_samples": 419,
+  "n_samples": 436,
   "n_samples_from_csv": 0,
   "date_range": [
     "2025-09-05",
-    "2026-11-20"
+    "2026-11-27"
   ],
   "n_folds": 5,
   "oof_metrics": {
-    "accuracy": 0.658,
-    "logloss": 0.6195,
-    "brier": 0.2158,
-    "market_logloss": 0.6195
+    "accuracy": 0.6583,
+    "logloss": 0.6311,
+    "brier": 0.2206,
+    "market_logloss": 0.6181
   },
   "edge_gate": {
-    "n": 345,
+    "n": 360,
     "criterion": "logloss_vs_market",
-    "model_logloss": 0.6195,
-    "market_logloss": 0.6195,
-    "logloss_gain": -0.0,
-    "brier_model": 0.2158,
-    "brier_market": 0.2158,
-    "model_acc": 0.658,
-    "favorite_acc": 0.658,
-    "delta": 0.0,
+    "model_logloss": 0.6311,
+    "market_logloss": 0.6181,
+    "logloss_gain": -0.013,
+    "brier_model": 0.2206,
+    "brier_market": 0.2154,
+    "model_acc": 0.6583,
+    "favorite_acc": 0.6611,
+    "delta": -0.0028,
     "edge_validated": false,
-    "validation": "temporal OOF log loss 0.6195 vs market 0.6195 (-0.0000, n=345) \u2014 no demonstrated edge over the market"
+    "validation": "temporal OOF log loss 0.6311 vs market 0.6181 (-0.0130, n=360) \u2014 no demonstrated edge over the market"
   },
   "feature_importance": []
 }
