@@ -219,9 +219,16 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   `--from D`, backfills settled ones plus Kalshi's hourly candles (`quote_source = 'candle_1h'`, the bid/ask at the
   end of each hour, kept for the 12 h before each market closes). Every Kalshi market's ticker, rules text and
   Kalshi's own settlement (including fair-price settlements) are stored in `multisport_kalshi_markets` (sql/014).
-  `kalshi-combos` (each run) stores a fixed quarter of the settled 2-8 leg NBA/NFL Kalshi combos that traded in `multisport_kalshi_combos`
-  (sql/015): legs, last traded price, result, and the product of the legs' own prices from our quotes within 3 h
-  before the combo was created (NULL when a leg has no quote). Rows are kept 45 days.
+  `kalshi-combos` (each run) samples Kalshi combos traded before NBA/NFL games: every 20 minutes within 3 h of a
+  start it reads the latest 1000 trades on Kalshi's public trade feed, keeps the combo trades and stores 2-8 leg
+  NBA/NFL combos in `multisport_kalshi_combos` (sql/015, 017): legs, the price paid and when, the result (filled in
+  later), and the product of the legs' own prices from our quotes at that time (NULL when a leg has no quote).
+  Rows are kept 45 days. Rows without `trade_time` came from the settled-market listing, which mostly holds
+  combos made during games.
+  `leg-pairs` (daily, 10 UTC) fits how strongly two legs of one game move together, per pair type, from settled
+  Kalshi markets (`prop_analysis/leg_pairs.py`), stores each combo's chance under that model in `pair_prob`
+  (fitted only on games finished before the combo traded) and saves a `leg_pairs` report comparing it with the
+  product of leg prices and the price paid, for combos traded before their first game.
 * **Common record.** The view `multisport_prop_records` gives one row per quote: sport, game, player or team,
   statistic, threshold, direction (Yes = over), source and book, original market id and rules, quote time,
   Yes and No prices (decimal odds, or Kalshi dollars: Yes = ask, No = 1 - bid), displayed probability, result and

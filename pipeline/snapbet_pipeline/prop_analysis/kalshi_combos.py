@@ -1,16 +1,22 @@
 """Kalshi combos (multivariate markets) that traded, for NBA and NFL (public API, no key, no credits).
 
 Kalshi lists every combo someone traded as its own market: its legs (`mve_selected_legs`), the last traded
-price and, once every leg has settled, the result. `collect` reads the settled listing newest first, keeps
-combos whose legs are all NBA/NFL markets and that actually traded (2-8 legs, a fixed quarter of them,
-kept 45 days: one NBA night has ~25,000), and stores each with the product of its
-legs' own prices from our Kalshi quotes shortly before the combo was created. That lets us ask whether
-combos are priced above or below their legs, and how often they hit, without trading.
+price and, once every leg has settled, the result.
 
-Limits: the price is the LAST trade (a combo can trade more than once); leg prices exist only for markets
-we quote (so `leg_mid_product` is NULL when a leg is missing); the listing's order is only roughly newest
-first, so a run reads a margin past the newest combo already stored; a run reads at most 150 pages, so on
-busy nights it covers the most recent part of the listing only.
+`collect_trades` (the hourly path) samples combos traded BEFORE games: every 20 minutes within 3 hours of an
+NBA/NFL start it reads the 1000 most recent trades on all of Kalshi (a few seconds' worth), keeps the combo
+trades, looks their markets up for the legs, and stores combos of 2-8 NBA/NFL legs with the price actually
+paid (`trade_price`, `trade_time`) and the product of the legs' own prices from our quotes at that time.
+`settle` fills in results later. That lets us ask whether combos are priced above or below their legs, and
+how often they hit, without trading. Rows are kept 45 days.
+
+`collect` (manual) reads the settled-market listing instead. That listing is ordered by CREATION time and is
+flooded by combos made during games, whose leg quotes are up to an hour old and whose last trade may already
+know part of the result, so it is not a fair sample of pre-game prices.
+
+Limits: a sample, not every combo (and a mark can also catch combos on a game already in play: compare
+`trade_time` with the first leg's start); leg prices exist only for markets we quote (`leg_mid_product` is
+NULL when a leg is missing); leg quotes are hourly, so up to an hour older than the trade.
 """
 from __future__ import annotations
 
@@ -39,6 +45,10 @@ MAX_PAGES = 150                                    # per run; ~1000 combos a pag
 MAX_LEGS = 8                                       # longer combos are lottery tickets with huge leg lists
 SAMPLE_ONE_IN = 4                                  # one NBA night has ~25,000 such combos; a fixed quarter is kept
 KEEP_DAYS = 45
+TRADE_SLICE = timedelta(minutes=20)                # one page (1000) of all Kalshi trades is read at each such mark
+PREGAME_WINDOW = timedelta(hours=3)                # ... when an NBA/NFL game starts within this long after the mark
+LOOKUP_BATCH = 100                                 # tickers per markets request (longer URLs are refused)
+SETTLE_WINDOW = timedelta(days=3)
 
 
 def sampled(ticker: str) -> bool:
@@ -48,7 +58,7 @@ def sampled(ticker: str) -> bool:
 UPSERT = """
 INSERT INTO multisport_kalshi_combos (ticker, collection_ticker, n_legs, legs, sports, n_games, repeat_player_legs,
     created_time, close_time, settled_at, last_price, volume, result, settlement_value, legs_quoted,
-    leg_mid_product, leg_ask_product)
+    leg_mid_product, leg_ask_product, trade_price, trade_time, trade_count, taker_side)
 VALUES %s
 ON CONFLICT (ticker) DO UPDATE SET last_price = EXCLUDED.last_price, volume = EXCLUDED.volume,
     result = EXCLUDED.result, settlement_value = EXCLUDED.settlement_value, settled_at = EXCLUDED.settled_at,
@@ -92,10 +102,15 @@ def combo_row(market: Dict) -> Optional[Dict]:
     }
 
 
+def _when(row: Dict):
+    """The time a combo's legs are priced at: the sampled trade when there is one, else its creation."""
+    return row.get("trade_time") or row["created_time"]
+
+
 def _leg_quotes(conn, rows: List[Dict]) -> Dict[str, List]:
     """Our Kalshi quotes for every leg ticker, oldest first: ticker -> [(ts, bid, ask), ...]."""
     tickers = sorted({leg.split("|")[0] for r in rows for leg in r["legs"]})
-    times = [r["created_time"] for r in rows if r["created_time"]]
+    times = [_when(r) for r in rows if _when(r)]
     if not tickers or not times:
         return {}
     with conn.cursor() as cur:
@@ -111,17 +126,36 @@ def _leg_quotes(conn, rows: List[Dict]) -> Dict[str, List]:
     return out
 
 
+def _quote_at(created, series) -> Optional[tuple]:
+    """The last usable (ts, bid, ask) at or before `created`, not older than QUOTE_MAX_AGE."""
+    best = None
+    for ts, b, a in series:
+        if created is None or ts > created:
+            break
+        best = (ts, b, a)
+    if not best or created - best[0] > QUOTE_MAX_AGE or not (0 < best[1] < best[2] <= 1):
+        return None
+    return best
+
+
+def leg_mids(row: Dict, quotes: Dict[str, List]) -> Optional[List[float]]:
+    """Each leg's Yes mid price when the combo was created; None unless every leg has a usable quote."""
+    out = []
+    for leg in row["legs"]:
+        q = _quote_at(_when(row), quotes.get(leg.split("|")[0], ()))
+        if not q:
+            return None
+        out.append((q[1] + q[2]) / 2)
+    return out
+
+
 def price_legs(row: Dict, quotes: Dict[str, List]) -> None:
     """Fill legs_quoted and, when every leg has a usable quote, the products of the legs' prices."""
-    created, mid, ask, n = row["created_time"], 1.0, 1.0, 0
+    mid, ask, n = 1.0, 1.0, 0
     for leg in row["legs"]:
         tk, side = leg.split("|")
-        best = None
-        for ts, b, a in quotes.get(tk, ()):
-            if created is None or ts > created:
-                break
-            best = (ts, b, a)
-        if not best or created - best[0] > QUOTE_MAX_AGE or not (0 < best[1] < best[2] <= 1):
+        best = _quote_at(_when(row), quotes.get(tk, ()))
+        if not best:
             continue
         n += 1
         m = (best[1] + best[2]) / 2
@@ -141,7 +175,8 @@ def _store(conn, rows: List[Dict]) -> None:
             r["ticker"], r["collection_ticker"], r["n_legs"], r["legs"], r["sports"], r["n_games"],
             r["repeat_player_legs"], r["created_time"], r["close_time"], r["settled_at"], r["last_price"],
             r["volume"], r["result"], r["settlement_value"], r["legs_quoted"], r["leg_mid_product"],
-            r["leg_ask_product"]) for r in rows], page_size=500)
+            r["leg_ask_product"], r.get("trade_price"), r.get("trade_time"), r.get("trade_count"),
+            r.get("taker_side")) for r in rows], page_size=500)
     conn.commit()
 
 
@@ -186,6 +221,103 @@ def collect(conn, since: Optional[datetime] = None, now: Optional[datetime] = No
                 out["reached_since"] = True
                 break
     with conn.cursor() as cur:
+        cur.execute("DELETE FROM multisport_kalshi_combos WHERE close_time < %s", (now - timedelta(days=KEEP_DAYS),))
+        out["pruned"] = cur.rowcount
+    conn.commit()
+    return out
+
+
+# ----------------------------------------------------------------------------- pre-game combos, from the trade feed
+
+def slice_marks(conn, start: datetime, end: datetime) -> List[datetime]:
+    """Marks every TRADE_SLICE in (start, end] that fall within PREGAME_WINDOW before an NBA/NFL game starts."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT DISTINCT commence_time FROM multisport_fixtures
+                        WHERE sport_key IN ('basketball_nba', 'americanfootball_nfl')
+                          AND commence_time > %s AND commence_time <= %s""", (start, end + PREGAME_WINDOW))
+        tips = [r[0] for r in cur.fetchall()]
+    step = int(TRADE_SLICE.total_seconds())
+    t = datetime.fromtimestamp((int(start.timestamp()) // step + 1) * step, timezone.utc)
+    out = []
+    while t <= end:
+        if any(timedelta(0) < tip - t <= PREGAME_WINDOW for tip in tips):
+            out.append(t)
+        t += TRADE_SLICE
+    return out
+
+
+def _lookup(fetch, tickers: List[str], sleep) -> List[Dict]:
+    out: List[Dict] = []
+    for i in range(0, len(tickers), LOOKUP_BATCH):
+        out.extend(_get(fetch, "markets", {"tickers": ",".join(tickers[i:i + LOOKUP_BATCH]), "limit": 1000},
+                        sleep=sleep, timeout=60).get("markets") or [])
+    return out
+
+
+def collect_trades(conn, since: Optional[datetime] = None, now: Optional[datetime] = None,
+                   fetch: Optional[Callable[..., requests.Response]] = None, sleep=time.sleep) -> Dict:
+    """Sample combos traded shortly BEFORE NBA/NFL games: at each mark read the 1000 most recent Kalshi trades,
+    keep the combo trades, look their markets up for the legs, and store each with the price actually paid."""
+    now = now or datetime.now(timezone.utc)
+    fetch = fetch or requests.get
+    if since is None:
+        with conn.cursor() as cur:
+            cur.execute("SELECT max(trade_time) FROM multisport_kalshi_combos")
+            newest = cur.fetchone()[0]
+        since = max(newest, now - 2 * FIRST_RUN_LOOKBACK) if newest else now - FIRST_RUN_LOOKBACK
+    out = {"since": since.isoformat(), "marks": 0, "combo_trades": 0, "stored": 0}
+    for mark in slice_marks(conn, since, now):
+        try:
+            trades = _get(fetch, "markets/trades", {"limit": 1000, "max_ts": int(mark.timestamp())},
+                          sleep=sleep, timeout=60).get("trades") or []
+            first: Dict[str, Dict] = {}
+            for t in trades:
+                if (t.get("ticker") or "").startswith(COMBO_SERIES):
+                    first[t["ticker"]] = t                # the feed is newest first: the earliest trade wins
+            out["marks"] += 1
+            out["combo_trades"] += len(first)
+            with conn.cursor() as cur:
+                cur.execute("SELECT ticker FROM multisport_kalshi_combos WHERE ticker = ANY(%s)", (list(first),))
+                known = {r[0] for r in cur.fetchall()}
+            rows = []
+            for m in _lookup(fetch, sorted(set(first) - known), sleep):
+                row, t = combo_row(m), first.get(m.get("ticker"))
+                if row and t and row["ticker"] not in known:
+                    row.update(trade_price=_num(t.get("yes_price_dollars")), trade_time=_ts(t.get("created_time")),
+                               trade_count=_num(t.get("count_fp")), taker_side=t.get("taker_side"))
+                    rows.append(row)
+            if rows:
+                _store(conn, rows)
+                out["stored"] += len(rows)
+        except (RuntimeError, requests.RequestException) as e:      # keep what is stored; later marks still run
+            out["error"] = str(e)
+    return out
+
+
+def settle(conn, now: Optional[datetime] = None, limit: int = 5000,
+           fetch: Optional[Callable[..., requests.Response]] = None, sleep=time.sleep) -> Dict:
+    """Read Kalshi's result for stored combos that have closed but have no result yet, and prune old rows."""
+    now = now or datetime.now(timezone.utc)
+    fetch = fetch or requests.get
+    with conn.cursor() as cur:
+        cur.execute("""SELECT ticker FROM multisport_kalshi_combos
+                        WHERE result IS NULL AND close_time < %s AND close_time > %s
+                        ORDER BY close_time DESC LIMIT %s""", (now, now - SETTLE_WINDOW, limit))
+        tickers = [r[0] for r in cur.fetchall()]
+    out = {"checked": len(tickers), "settled": 0}
+    try:
+        vals = [(m["ticker"], _num(m.get("last_price_dollars")), _num(m.get("volume_fp")), m["result"],
+                 _num(m.get("settlement_value_dollars")), _ts(m.get("settlement_ts")))
+                for m in _lookup(fetch, tickers, sleep) if m.get("result")]
+    except (RuntimeError, requests.RequestException) as e:
+        return dict(out, error=str(e))
+    with conn.cursor() as cur:
+        if vals:
+            execute_values(cur, """UPDATE multisport_kalshi_combos c SET last_price = v.p, volume = v.vol,
+                                       result = v.r, settlement_value = v.sv, settled_at = v.ts, collected_at = now()
+                                     FROM (VALUES %s) AS v(ticker, p, vol, r, sv, ts) WHERE c.ticker = v.ticker""",
+                           vals, template="(%s, %s::numeric, %s::numeric, %s, %s::numeric, %s::timestamptz)")
+            out["settled"] = len(vals)
         cur.execute("DELETE FROM multisport_kalshi_combos WHERE close_time < %s", (now - timedelta(days=KEEP_DAYS),))
         out["pruned"] = cur.rowcount
     conn.commit()

@@ -109,3 +109,52 @@ def test_collect_keeps_stored_rows_when_kalshi_fails(conn):
 
     out = kc.collect(conn, since=T0, now=T0 + timedelta(hours=6), fetch=fetch, sleep=lambda s: None)
     assert out["stored"] == 1 and "504" in out["error"] and not out["reached_since"] and len(calls) == 4
+
+
+def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn):
+    tip = T0 + timedelta(hours=1)
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO multisport_fixtures (sport, sport_key, event_id, home_team, away_team, commence_time)
+                       VALUES ('basketball', 'basketball_nba', 'ev1', 'Houston Rockets', 'Philadelphia 76ers', %s)""", (tip,))
+        for tk, bid, ask in ((A, 0.80, 0.84), (P, 0.76, 0.80)):
+            cur.execute("""INSERT INTO multisport_kalshi_snapshots (sport_key, event_id, kalshi_ticker, kalshi_event,
+                               game_key, market_type, line, yes_bid, yes_ask, last_price, ts_recorded, quote_source)
+                           VALUES ('basketball_nba', 'ev1', %s, 'E', 'X', 'player_points', 1, %s, %s, 0.5, %s, 'live')""",
+                        (tk, bid, ask, T0 - timedelta(minutes=50)))
+    conn.commit()
+    # marks every 20 minutes, only within 3 h before the tip: none after it
+    assert kc.slice_marks(conn, T0 - timedelta(minutes=45), T0 + timedelta(hours=3)) == [
+        T0 - timedelta(minutes=40) + i * kc.TRADE_SLICE for i in range(5)]
+    traded = (T0 - timedelta(minutes=25)).isoformat()
+    open_market = dict(market("KXMVECROSSCATEGORY-C1", [(A, "yes"), (P, "yes")], result=""), settlement_ts=None)
+    state = {"markets": [open_market, market("KXMVECROSSCATEGORY-C3", [(A, "yes"), ("KXNHLGAME-26NOV28BOSVAN-BOS", "yes")])]}
+    calls = []
+
+    def fetch(url, params=None, timeout=None):
+        calls.append((url.rsplit("/", 1)[-1], params))
+        if url.endswith("trades"):
+            return Resp({"trades": [
+                {"ticker": "KXMVECROSSCATEGORY-C1", "yes_price_dollars": "0.7000", "count_fp": "5.00",
+                 "taker_side": "yes", "created_time": (T0 - timedelta(minutes=21)).isoformat()},
+                {"ticker": "KXBTC15M-X", "yes_price_dollars": "0.5", "count_fp": "1", "created_time": traded},
+                {"ticker": "KXMVECROSSCATEGORY-C3", "yes_price_dollars": "0.2", "count_fp": "1", "created_time": traded},
+                {"ticker": "KXMVECROSSCATEGORY-C1", "yes_price_dollars": "0.6500", "count_fp": "9.00",
+                 "taker_side": "no", "created_time": traded}]})
+        return Resp(state)
+
+    now = T0 - timedelta(minutes=5)
+    out = kc.collect_trades(conn, since=T0 - timedelta(minutes=45), now=now, fetch=fetch, sleep=lambda s: None)
+    assert out["marks"] == 2 and out["stored"] == 1                      # second mark: C1 is already stored
+    assert [c[0] for c in calls] == ["trades", "markets", "trades", "markets"]
+    assert calls[1][1]["tickers"] == "KXMVECROSSCATEGORY-C1,KXMVECROSSCATEGORY-C3" and "C1" not in calls[3][1]["tickers"]
+    with conn.cursor() as cur:
+        cur.execute("SELECT trade_price::float, trade_count::float, taker_side, leg_mid_product::float, result "
+                    "FROM multisport_kalshi_combos")
+        rows = cur.fetchall()
+    assert rows == [(0.65, 9.0, "no", pytest.approx(0.82 * 0.78), None)]  # the earliest sampled trade; legs at trade time
+    state["markets"] = [market("KXMVECROSSCATEGORY-C1", [(A, "yes"), (P, "yes")], result="yes", price="0.9900")]
+    assert kc.settle(conn, now=T0 + timedelta(hours=6), fetch=fetch, sleep=lambda s: None)["settled"] == 1
+    with conn.cursor() as cur:
+        cur.execute("SELECT result, trade_price::float, last_price::float FROM multisport_kalshi_combos")
+        assert cur.fetchall() == [("yes", 0.65, 0.99)]
+    assert kc.settle(conn, now=T0 + timedelta(hours=7), fetch=fetch, sleep=lambda s: None)["checked"] == 0
