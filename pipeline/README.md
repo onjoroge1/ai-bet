@@ -222,6 +222,11 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   `kalshi-combos` (each run) stores a fixed quarter of the settled 2-8 leg NBA/NFL Kalshi combos that traded in `multisport_kalshi_combos`
   (sql/015): legs, last traded price, result, and the product of the legs' own prices from our quotes within 3 h
   before the combo was created (NULL when a leg has no quote). Rows are kept 45 days.
+  `leg-pairs` (daily, 10 UTC) fits how strongly two legs of one game move together, per pair type, from settled
+  Kalshi markets (`prop_analysis/leg_pairs.py`), stores each combo's chance under that model in `pair_prob`
+  (fitted only on games finished before the combo was created) and saves a `leg_pairs` report. The listing
+  `kalshi-combos` reads is ordered by creation time, so most stored combos were created during games; only
+  combos created before their first game are a fair test of the model against the price.
 * **Common record.** The view `multisport_prop_records` gives one row per quote: sport, game, player or team,
   statistic, threshold, direction (Yes = over), source and book, original market id and rules, quote time,
   Yes and No prices (decimal odds, or Kalshi dollars: Yes = ask, No = 1 - bid), displayed probability, result and

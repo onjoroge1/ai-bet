@@ -8,8 +8,9 @@ legs' own prices from our Kalshi quotes shortly before the combo was created. Th
 combos are priced above or below their legs, and how often they hit, without trading.
 
 Limits: the price is the LAST trade (a combo can trade more than once); leg prices exist only for markets
-we quote (so `leg_mid_product` is NULL when a leg is missing); the listing's order is only roughly newest
-first, so a run reads a margin past the newest combo already stored; a run reads at most 150 pages, so on
+we quote (so `leg_mid_product` is NULL when a leg is missing); the listing is ordered by CREATION time,
+newest first, so most combos a run reaches were created during games (their leg quotes are up to an hour
+old and their last trade may already know part of the result) and few were created before tip-off; a run reads at most 150 pages, so on
 busy nights it covers the most recent part of the listing only.
 """
 from __future__ import annotations
@@ -111,17 +112,36 @@ def _leg_quotes(conn, rows: List[Dict]) -> Dict[str, List]:
     return out
 
 
+def _quote_at(created, series) -> Optional[tuple]:
+    """The last usable (ts, bid, ask) at or before `created`, not older than QUOTE_MAX_AGE."""
+    best = None
+    for ts, b, a in series:
+        if created is None or ts > created:
+            break
+        best = (ts, b, a)
+    if not best or created - best[0] > QUOTE_MAX_AGE or not (0 < best[1] < best[2] <= 1):
+        return None
+    return best
+
+
+def leg_mids(row: Dict, quotes: Dict[str, List]) -> Optional[List[float]]:
+    """Each leg's Yes mid price when the combo was created; None unless every leg has a usable quote."""
+    out = []
+    for leg in row["legs"]:
+        q = _quote_at(row["created_time"], quotes.get(leg.split("|")[0], ()))
+        if not q:
+            return None
+        out.append((q[1] + q[2]) / 2)
+    return out
+
+
 def price_legs(row: Dict, quotes: Dict[str, List]) -> None:
     """Fill legs_quoted and, when every leg has a usable quote, the products of the legs' prices."""
-    created, mid, ask, n = row["created_time"], 1.0, 1.0, 0
+    mid, ask, n = 1.0, 1.0, 0
     for leg in row["legs"]:
         tk, side = leg.split("|")
-        best = None
-        for ts, b, a in quotes.get(tk, ()):
-            if created is None or ts > created:
-                break
-            best = (ts, b, a)
-        if not best or created - best[0] > QUOTE_MAX_AGE or not (0 < best[1] < best[2] <= 1):
+        best = _quote_at(row["created_time"], quotes.get(tk, ()))
+        if not best:
             continue
         n += 1
         m = (best[1] + best[2]) / 2
