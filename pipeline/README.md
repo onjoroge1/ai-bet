@@ -219,6 +219,9 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   `--from D`, backfills settled ones plus Kalshi's hourly candles (`quote_source = 'candle_1h'`, the bid/ask at the
   end of each hour, kept for the 12 h before each market closes). Every Kalshi market's ticker, rules text and
   Kalshi's own settlement (including fair-price settlements) are stored in `multisport_kalshi_markets` (sql/014).
+  `kalshi-combos` (each run) stores a fixed quarter of the settled 2-8 leg NBA/NFL Kalshi combos that traded in `multisport_kalshi_combos`
+  (sql/015): legs, last traded price, result, and the product of the legs' own prices from our quotes within 3 h
+  before the combo was created (NULL when a leg has no quote). Rows are kept 45 days.
 * **Common record.** The view `multisport_prop_records` gives one row per quote: sport, game, player or team,
   statistic, threshold, direction (Yes = over), source and book, original market id and rules, quote time,
   Yes and No prices (decimal odds, or Kalshi dollars: Yes = ask, No = 1 - bid), displayed probability, result and

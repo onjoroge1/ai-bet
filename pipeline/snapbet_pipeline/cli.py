@@ -22,6 +22,7 @@ laptop run exactly the same code:
   snapbet-pipeline prop-results       # every prop line graded (no-vig over/under, best prices, result) + calibration
   snapbet-pipeline boxscores [--from D --to D]  # ESPN player box scores (free); default: last 2 ET days
   snapbet-pipeline kalshi-props [--from D]    # Kalshi player props (public, free); --from: backfill settled ones + hourly candles
+  snapbet-pipeline kalshi-combos [--from D]   # settled NBA/NFL Kalshi combos that traded: legs, last price, result, leg prices
   snapbet-pipeline prop-analysis [--backtest] [--from D] [--to D]
                                       # prop estimates + priced lines (live); --backtest: walk-forward past games,
                                       #   then evaluation, market timing and injury event study (paper only)
@@ -61,7 +62,7 @@ from .retention import prune
 from .props import collect_props
 from . import prop_shop
 from . import prop_results
-from .prop_analysis import kalshi_props, records as prop_records, run as prop_analysis
+from .prop_analysis import kalshi_combos, kalshi_props, records as prop_records, run as prop_analysis
 from .boxscores import collect_boxscores, recent_days
 from .injuries import collect_injuries
 from .train import should_train, train_sport
@@ -177,6 +178,11 @@ def cmd_prop_flags(conn, s: Settings, args) -> Dict:
     return prop_shop.report(conn)
 
 
+def cmd_kalshi_combos(conn, s: Settings, args) -> Dict:
+    since = datetime.fromisoformat(args.date_from).replace(tzinfo=timezone.utc) if args.date_from else None
+    return kalshi_combos.collect(conn, since=since)
+
+
 def cmd_kalshi_props(conn, s: Settings, args) -> Dict:
     if args.date_from:
         since = datetime.fromisoformat(args.date_from).replace(tzinfo=timezone.utc)
@@ -287,6 +293,7 @@ def cmd_run(conn, s: Settings, args) -> Dict:
     # prop analysis (research): Kalshi settlements, prop settlement, live estimates; once a day the
     # walk-forward backtest and evaluation report
     for name, fn in (("kalshi_settle", lambda: kalshi_props.settle(conn)),
+                     ("kalshi_combos", lambda: kalshi_combos.collect(conn)),
                      ("prop_actuals", lambda: prop_records.refresh_actuals(conn)),
                      ("prop_analysis", lambda: {**prop_analysis.live(conn), **prop_analysis.settle_live(conn)})):
         try:
@@ -364,7 +371,7 @@ def cmd_status(conn, s: Settings, args) -> Dict:
 
 COMMANDS = {"migrate": cmd_migrate, "collect": cmd_collect, "kalshi": cmd_kalshi, "results": cmd_results, "sync": cmd_sync,
             "train": cmd_train, "predict": cmd_predict, "settle": cmd_settle, "run": cmd_run,
-            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report,
+            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report,
             "import-odds-api-history": cmd_import_odds_api_history}
 
 
