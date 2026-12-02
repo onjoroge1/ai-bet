@@ -223,7 +223,7 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   start it reads the latest 1000 trades on Kalshi's public trade feed, keeps the combo trades and stores 2-8 leg
   NBA/NFL combos in `multisport_kalshi_combos` (sql/015, 017): legs, the price paid and when, the result (filled in
   later), and the product of the legs' own prices from our quotes at that time (NULL when a leg has no quote).
-  Rows are kept 45 days. Rows without `trade_time` came from the settled-market listing, which mostly holds
+  Rows are never deleted (settled combos are training data). Rows without `trade_time` came from the settled-market listing, which mostly holds
   combos made during games.
   `leg-pairs` (daily, 10 UTC) fits how strongly two legs of one game move together, per pair type, from settled
   Kalshi markets (`prop_analysis/leg_pairs.py`), stores each combo's chance under that model in `pair_prob`
@@ -297,7 +297,9 @@ $0.15-0.30 per game; `--max-games` caps a run. Nothing here bets or publishes pi
 
 ## Retention: `prune`
 
-`snapbet-pipeline prune [--keep-days 7] [--dry-run]` runs nightly (in the train workflow). For games
+**Not scheduled since Dec 2026: nothing is deleted automatically**, so every quote stays available for
+modelling. The database grows by roughly 100 MB a day in season as a result. `prune` remains as a manual
+command: `snapbet-pipeline prune [--keep-days 7] [--dry-run]`. For games
 that started more than `--keep-days` ago it thins **per-bookmaker** odds and **Kalshi** snapshots to:
 the opening capture, the closing capture (last before the start), and the first capture in each
 6-hour window; in-play per-book rows are dropped. **Consensus rows are never deleted** (training,
