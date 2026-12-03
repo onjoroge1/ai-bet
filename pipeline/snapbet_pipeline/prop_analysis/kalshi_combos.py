@@ -3,12 +3,13 @@
 Kalshi lists every combo someone traded as its own market: its legs (`mve_selected_legs`), the last traded
 price and, once every leg has settled, the result.
 
-`collect_trades` (the hourly path) samples combos traded BEFORE games: every 20 minutes within 3 hours of an
-NBA/NFL start it reads the 1000 most recent trades on all of Kalshi (a few seconds' worth), keeps the combo
+`collect_trades` (the hourly path) samples combos traded BEFORE games: every 5 minutes within 3 hours of an
+NBA/NFL start it reads the 2000 most recent trades on all of Kalshi (about 10 seconds' worth), keeps the combo
 trades, looks their markets up for the legs, and stores combos of 2-8 NBA/NFL legs with the price actually
 paid (`trade_price`, `trade_time`) and the product of the legs' own prices from our quotes at that time.
-`settle` fills in results later. That lets us ask whether combos are priced above or below their legs, and
-how often they hit, without trading. Rows are kept 45 days.
+`collect_history` then keeps every trade of each such combo (multisport_kalshi_combo_trades, append-only),
+and `settle` fills in results. That lets us ask whether combos are priced above or below their legs, and
+how often they hit, without trading. Nothing is deleted.
 
 `collect` (manual) reads the settled-market listing instead. That listing is ordered by CREATION time and is
 flooded by combos made during games, whose leg quotes are up to an hour old and whose last trade may already
@@ -44,7 +45,10 @@ FIRST_RUN_LOOKBACK = timedelta(hours=30)
 MAX_PAGES = 150                                    # per run; ~1000 combos a page
 MAX_LEGS = 8                                       # longer combos are lottery tickets with huge leg lists
 SAMPLE_ONE_IN = 4                                  # one NBA night has ~25,000 such combos; a fixed quarter is kept
-TRADE_SLICE = timedelta(minutes=20)                # one page (1000) of all Kalshi trades is read at each such mark
+TRADE_SLICE = timedelta(minutes=5)                 # the newest trades on all of Kalshi are read at each such mark
+TRADE_PAGES = 2                                    # ... this many pages of 1000 (about 10 seconds of trading)
+HISTORY_AFTER = timedelta(hours=3)                 # a combo's own trades are kept up to this long after the sampled one
+HISTORY_PAGES = 3                                  # ... at most this many pages of 1000, newest first
 PREGAME_WINDOW = timedelta(hours=3)                # ... when an NBA/NFL game starts within this long after the mark
 LOOKUP_BATCH = 100                                 # tickers per markets request (longer URLs are refused)
 SETTLE_WINDOW = timedelta(days=10)   # keep asking for a result this long after the trade
@@ -58,7 +62,7 @@ def sampled(ticker: str) -> bool:
 UPSERT = """
 INSERT INTO multisport_kalshi_combos (ticker, collection_ticker, n_legs, legs, sports, n_games, repeat_player_legs,
     created_time, close_time, settled_at, last_price, volume, result, settlement_value, legs_quoted,
-    leg_mid_product, leg_ask_product, trade_price, trade_time, trade_count, taker_side)
+    leg_mid_product, leg_ask_product, trade_price, trade_time, trade_count, taker_side, leg_quote_age_min)
 VALUES %s
 ON CONFLICT (ticker) DO UPDATE SET last_price = EXCLUDED.last_price, volume = EXCLUDED.volume,
     result = EXCLUDED.result, settlement_value = EXCLUDED.settlement_value, settled_at = EXCLUDED.settled_at,
@@ -151,19 +155,21 @@ def leg_mids(row: Dict, quotes: Dict[str, List]) -> Optional[List[float]]:
 
 def price_legs(row: Dict, quotes: Dict[str, List]) -> None:
     """Fill legs_quoted and, when every leg has a usable quote, the products of the legs' prices."""
-    mid, ask, n = 1.0, 1.0, 0
+    mid, ask, n, age = 1.0, 1.0, 0, timedelta(0)
     for leg in row["legs"]:
         tk, side = leg.split("|")
         best = _quote_at(_when(row), quotes.get(tk, ()))
         if not best:
             continue
         n += 1
+        age = max(age, _when(row) - best[0])
         m = (best[1] + best[2]) / 2
         mid *= m if side == "yes" else 1 - m
         ask *= best[2] if side == "yes" else 1 - best[1]
     row["legs_quoted"] = n
     full = n == len(row["legs"])
     row["leg_mid_product"], row["leg_ask_product"] = (mid, ask) if full else (None, None)
+    row["leg_quote_age_min"] = round(age.total_seconds() / 60, 1) if full else None
 
 
 def _store(conn, rows: List[Dict]) -> None:
@@ -176,7 +182,7 @@ def _store(conn, rows: List[Dict]) -> None:
             r["repeat_player_legs"], r["created_time"], r["close_time"], r["settled_at"], r["last_price"],
             r["volume"], r["result"], r["settlement_value"], r["legs_quoted"], r["leg_mid_product"],
             r["leg_ask_product"], r.get("trade_price"), r.get("trade_time"), r.get("trade_count"),
-            r.get("taker_side")) for r in rows], page_size=500)
+            r.get("taker_side"), r.get("leg_quote_age_min")) for r in rows], page_size=500)
     conn.commit()
 
 
@@ -265,8 +271,15 @@ def collect_trades(conn, since: Optional[datetime] = None, now: Optional[datetim
     out = {"since": since.isoformat(), "marks": 0, "combo_trades": 0, "stored": 0}
     for mark in slice_marks(conn, since, now):
         try:
-            trades = _get(fetch, "markets/trades", {"limit": 1000, "max_ts": int(mark.timestamp())},
-                          sleep=sleep, timeout=60).get("trades") or []
+            trades, cursor = [], None
+            for _ in range(TRADE_PAGES):
+                page = _get(fetch, "markets/trades", dict({"limit": 1000, "max_ts": int(mark.timestamp())},
+                                                          **({"cursor": cursor} if cursor else {})),
+                            sleep=sleep, timeout=60)
+                trades.extend(page.get("trades") or [])
+                cursor = page.get("cursor")
+                if not cursor:
+                    break
             first: Dict[str, Dict] = {}
             for t in trades:
                 if (t.get("ticker") or "").startswith(COMBO_SERIES):
@@ -288,6 +301,49 @@ def collect_trades(conn, since: Optional[datetime] = None, now: Optional[datetim
                 out["stored"] += len(rows)
         except (RuntimeError, requests.RequestException) as e:      # keep what is stored; later marks still run
             out["error"] = str(e)
+    return out
+
+
+def collect_history(conn, now: Optional[datetime] = None, limit: int = 1500,
+                    fetch: Optional[Callable[..., requests.Response]] = None, sleep=time.sleep) -> Dict:
+    """Keep every trade of each sampled combo, up to HISTORY_AFTER past the sampled trade (so all of its pre-game
+    trading and the start of the game), in multisport_kalshi_combo_trades. Each combo is read once, after that
+    window has passed; rows are only ever added."""
+    now = now or datetime.now(timezone.utc)
+    fetch = fetch or requests.get
+    with conn.cursor() as cur:
+        cur.execute("""SELECT ticker, trade_time FROM multisport_kalshi_combos
+                        WHERE trades_through IS NULL AND trade_time IS NOT NULL AND trade_time < %s
+                        ORDER BY trade_time LIMIT %s""", (now - HISTORY_AFTER, limit))
+        todo = cur.fetchall()
+    out = {"combos": 0, "trades": 0}
+    for ticker, traded in todo:
+        through, rows, cursor = traded + HISTORY_AFTER, [], None
+        try:
+            for _ in range(HISTORY_PAGES):
+                page = _get(fetch, "markets/trades", dict({"ticker": ticker, "limit": 1000,
+                                                           "max_ts": int(through.timestamp())},
+                                                          **({"cursor": cursor} if cursor else {})),
+                            sleep=sleep, timeout=60)
+                rows.extend((t["trade_id"], ticker, _ts(t.get("created_time")), _num(t.get("yes_price_dollars")),
+                             _num(t.get("count_fp")), t.get("taker_side"))
+                            for t in page.get("trades") or [] if t.get("trade_id") and t.get("ticker") == ticker)
+                cursor = page.get("cursor")
+                if not cursor:
+                    break
+        except (RuntimeError, requests.RequestException) as e:      # what is stored stays; the rest waits for the next run
+            out["error"] = str(e)
+            break
+        rows = [r for r in rows if r[2] and r[3] is not None and r[4] is not None]
+        with conn.cursor() as cur:
+            if rows:
+                execute_values(cur, """INSERT INTO multisport_kalshi_combo_trades
+                                           (trade_id, ticker, created_time, yes_price, count, taker_side)
+                                       VALUES %s ON CONFLICT (trade_id) DO NOTHING""", rows, page_size=1000)
+            cur.execute("UPDATE multisport_kalshi_combos SET trades_through = %s WHERE ticker = %s", (through, ticker))
+        conn.commit()
+        out["combos"] += 1
+        out["trades"] += len(rows)
     return out
 
 

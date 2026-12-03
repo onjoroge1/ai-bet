@@ -264,48 +264,91 @@ def _scores(d: pd.DataFrame, col: str) -> Dict:
             "logloss": round(float(-(y * np.log(p) + (1 - y) * np.log(1 - p)).mean()), 5)}
 
 
+TAKER_FEE = 0.07      # Kalshi's taker fee per contract: 0.07 x price x (1 - price) (series fee_type "quadratic...")
+NIGHT_SHIFT = timedelta(hours=10)    # first start - 10 h, as a UTC date, puts one evening's games on one date
+
+
+def side_returns(price, y) -> Dict[str, np.ndarray]:
+    """Return per dollar staked from buying Yes, or No, at the traded price: before and after the taker fee.
+    The fee is charged on the whole order and rounded up to a cent, so small orders pay slightly more."""
+    p, y = np.asarray(price, float), np.asarray(y, float)
+    fee = TAKER_FEE * p * (1 - p)
+    return {"yes": (y - p) / p, "no": (p - y) / (1 - p),
+            "yes_net": (y - p - fee) / (p + fee), "no_net": (p - y - fee) / (1 - p + fee)}
+
+
+def _market_block(name: str, g: pd.DataFrame) -> Dict:
+    """Did buyers of these combos overpay? Price paid against how often they hit, both sides, after fees."""
+    out = {"group": name, "combos": int(len(g)), "nights": int(g["night"].nunique()),
+           "avg_price": round(float(g["price"].mean()), 4), "hit_rate": round(float(g["y"].mean()), 4)}
+    for k, v in side_returns(g["price"], g["y"]).items():
+        out[f"{k}_return"] = round(float(v.mean()), 4)
+        if k.endswith("_net"):
+            out[f"{k}_ci90"] = cluster_ci(pd.Series(v), g["night"])
+    return out
+
+
 def _paper(d: pd.DataFrame, col: str, edge: float = 1.1) -> Dict:
-    """Paper result of buying, at the last traded price, combos the estimate puts at least 10% above it."""
+    """Paper result, after the taker fee, of buying at the traded price the combos the estimate puts at least
+    10% above it. The range resamples nights (None with fewer than 3)."""
     b = d[d[col] > d["price"] * edge]
     if b.empty:
         return {"combos": 0}
-    return {"combos": int(len(b)), "avg_price": round(float(b["price"].mean()), 4),
-            "hit_rate": round(float(b["y"].mean()), 4),
-            "return_per_dollar": round(float((b["y"] / b["price"] - 1).mean()), 4)}
+    r = side_returns(b["price"], b["y"])
+    return {"combos": int(len(b)), "nights": int(b["night"].nunique()), "avg_price": round(float(b["price"].mean()), 4),
+            "hit_rate": round(float(b["y"].mean()), 4), "return_per_dollar": round(float(r["yes"].mean()), 4),
+            "net_return_per_dollar": round(float(r["yes_net"].mean()), 4),
+            "net_ci90": cluster_ci(pd.Series(r["yes_net"]), b["night"])}
 
 
 def combo_eval(conn) -> Dict:
-    """Stored combos: the pair model against the plain product of leg prices and the combo's own last price.
-    Only combos created BEFORE their first game started are a fair test: during a game our hourly leg quotes
-    are stale and the last trade already knows part of the result."""
+    """Stored combos against their results, using only the price of a trade we sampled (never a later last
+    price). A combo counts as "before the games" only when every leg maps to a fixture and the trade came
+    before the first start; a trade after any known start is "during the games"; the rest is "start unknown".
+    `market`: was the price paid too high or too low (both sides, after fees). `estimates`: the price against
+    the product of leg prices and the pair model, on combos with every leg priced."""
     d = pd.read_sql("""
-        SELECT COALESCE(c.trade_price, c.last_price)::float AS price, c.leg_mid_product::float AS product, c.pair_prob::float AS pair,
-               c.result, c.n_games, c.repeat_player_legs, c.close_time, COALESCE(c.trade_time, c.created_time) AS created_time,
-               (SELECT min(f.commence_time) FROM unnest(c.legs) l
-                  JOIN multisport_kalshi_markets k ON k.ticker = split_part(l, '|', 1)
-                  JOIN multisport_fixtures f ON f.event_id = k.event_id) AS first_tip
+        SELECT c.trade_price::float AS price, c.leg_mid_product::float AS product, c.pair_prob::float AS pair,
+               c.result, c.n_legs, c.n_games, c.repeat_player_legs, c.trade_time, t.first_tip, t.mapped
           FROM multisport_kalshi_combos c
-         WHERE c.pair_prob IS NOT NULL AND c.leg_mid_product IS NOT NULL AND c.result IN ('yes', 'no')
-           AND COALESCE(c.trade_price, c.last_price) > 0 AND COALESCE(c.trade_price, c.last_price) < 1""", conn)
+          LEFT JOIN LATERAL (SELECT min(f.commence_time) AS first_tip, count(*) AS mapped
+                               FROM unnest(c.legs) l
+                               JOIN multisport_kalshi_markets k ON k.ticker = split_part(l, '|', 1)
+                               JOIN multisport_fixtures f ON f.event_id = k.event_id) t ON TRUE
+         WHERE c.trade_price > 0 AND c.trade_price < 1 AND c.trade_time IS NOT NULL
+           AND c.result IN ('yes', 'no')""", conn)
     if d.empty:
         return {"combos": 0}
     d["y"] = (d["result"] == "yes").astype(float)
-    pre = pd.to_datetime(d["created_time"], utc=True) < pd.to_datetime(d["first_tip"], utc=True)
-    d["when"] = np.where(pre, "before the games", "during the games")
+    traded, tip = pd.to_datetime(d["trade_time"], utc=True), pd.to_datetime(d["first_tip"], utc=True)
+    d["when"] = np.where(tip.notna() & (traded >= tip), "during the games",
+                         np.where((d["mapped"] == d["n_legs"]) & (traded < tip), "before the games", "start unknown"))
+    d["night"] = (tip.fillna(traded) - NIGHT_SHIFT).dt.date
+    d["legs"] = np.where(d["n_legs"] >= 5, "5 or more legs", d["n_legs"].astype(str) + " legs")
     d["group"] = np.where(d["repeat_player_legs"] > 0, "repeated player",
                           np.where(d["n_games"] == 1, "one game, different players", "several games"))
+    before = d[d["when"] == "before the games"]
+    priced = before[before["product"].notna() & before["pair"].notna()]
 
     def block(name, g):
         return {"group": name, "combos": int(len(g)), "hit_rate": round(float(g["y"].mean()), 4),
                 "price": _scores(g, "price"), "product": _scores(g, "product"), "pair": _scores(g, "pair"),
                 "median_pair_over_product": round(float((g["pair"] / g["product"]).median()), 3)}
-    before = d[d["when"] == "before the games"]
-    return {"combos": int(len(d)), "nights": int(pd.to_datetime(d["close_time"], utc=True).dt.date.nunique()),
-            "by_when": [block(k, g) for k, g in d.groupby("when")],
-            "before_by_group": [block(k, g) for k, g in before.groupby("group")],
-            "paper_pair": _paper(before, "pair"), "paper_product": _paper(before, "product"),
-            "note": "price is the sampled trade when there is one, else the last trade; paper_* buy, at that price, combos created before the games that the estimate puts "
-                    "10% above that price; lower brier / logloss is better"}
+    out = {"combos": int(len(d)), "nights": int(before["night"].nunique()),
+           "by_when": [{"group": k, "combos": int(len(g)), "avg_price": round(float(g["price"].mean()), 4),
+                        "hit_rate": round(float(g["y"].mean()), 4)} for k, g in d.groupby("when")],
+           "note": "price is the sampled trade (never a later last price); returns are per dollar staked, _net "
+                   "after a 7% x price x (1 - price) taker fee; ranges resample nights and are None with fewer than "
+                   "3; paper_* buy combos the estimate puts 10% above the price; lower brier / logloss is better"}
+    if len(before):
+        out["market"] = {"all": _market_block("all", before),
+                         "by_legs": [_market_block(k, g) for k, g in before.groupby("legs")],
+                         "by_night": [{"night": str(k), "combos": int(len(g)), "avg_price": round(float(g["price"].mean()), 4),
+                                       "hit_rate": round(float(g["y"].mean()), 4)} for k, g in before.groupby("night")]}
+    if len(priced):
+        out["estimates"] = {"all": block("all", priced), "by_group": [block(k, g) for k, g in priced.groupby("group")],
+                            "paper_pair": _paper(priced, "pair"), "paper_product": _paper(priced, "product")}
+    return out
 
 
 # ----------------------------------------------------------------------------- run

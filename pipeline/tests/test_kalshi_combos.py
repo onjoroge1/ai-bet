@@ -111,7 +111,8 @@ def test_collect_keeps_stored_rows_when_kalshi_fails(conn):
     assert out["stored"] == 1 and "504" in out["error"] and not out["reached_since"] and len(calls) == 4
 
 
-def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn):
+def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn, monkeypatch):
+    monkeypatch.setattr(kc, "TRADE_SLICE", timedelta(minutes=20))
     tip = T0 + timedelta(hours=1)
     with conn.cursor() as cur:
         cur.execute("""INSERT INTO multisport_fixtures (sport, sport_key, event_id, home_team, away_team, commence_time)
@@ -154,6 +155,9 @@ def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn):
                     "FROM multisport_kalshi_combos")
         rows = cur.fetchall()
     assert rows == [(0.65, 9.0, "no", pytest.approx(0.82 * 0.78), None)]  # the earliest sampled trade; legs at trade time
+    with conn.cursor() as cur:
+        cur.execute("SELECT leg_quote_age_min::float FROM multisport_kalshi_combos")
+        assert cur.fetchone()[0] == 25.0                                  # quotes 50 min before the tip, trade 25 min before
     assert kc.settle(conn, now=T0 + timedelta(hours=1), fetch=fetch, sleep=lambda s: None)["checked"] == 0  # too soon
     state["markets"] = [market("KXMVECROSSCATEGORY-C1", [(A, "yes"), (P, "yes")], result="yes", price="0.9900")]
     assert kc.settle(conn, now=T0 + timedelta(hours=6), fetch=fetch, sleep=lambda s: None)["settled"] == 1
@@ -161,3 +165,35 @@ def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn):
         cur.execute("SELECT result, trade_price::float, last_price::float FROM multisport_kalshi_combos")
         assert cur.fetchall() == [("yes", 0.65, 0.99)]
     assert kc.settle(conn, now=T0 + timedelta(hours=7), fetch=fetch, sleep=lambda s: None)["checked"] == 0
+
+
+def test_collect_history_keeps_every_trade_once_the_window_has_passed(conn):
+    traded = T0 - timedelta(minutes=25)
+    with conn.cursor() as cur:
+        cur.execute("""INSERT INTO multisport_kalshi_combos (ticker, n_legs, legs, sports, n_games, repeat_player_legs,
+                           created_time, trade_time, trade_price) VALUES ('C1', 2, %s, '{nba}', 1, 1, %s, %s, 0.65)""",
+                    ([f"{A}|yes", f"{P}|yes"], traded, traded))
+    conn.commit()
+    calls = []
+
+    def trade(i, minutes, price):
+        return {"trade_id": f"t{i}", "ticker": "C1", "created_time": (traded + timedelta(minutes=minutes)).isoformat(),
+                "yes_price_dollars": price, "count_fp": "5.00", "taker_side": "yes"}
+
+    def fetch(url, params=None, timeout=None):
+        calls.append(params)
+        if "cursor" in params:
+            return Resp({"trades": [trade(1, 0, "0.6500")]})
+        return Resp({"cursor": "p2", "trades": [trade(3, 40, "0.9000"), trade(2, 10, "0.7000"),
+                                                 dict(trade(9, 5, "0.1"), ticker="OTHER")]})
+
+    assert kc.collect_history(conn, now=traded + timedelta(hours=1), fetch=fetch, sleep=lambda s: None)["combos"] == 0
+    out = kc.collect_history(conn, now=traded + timedelta(hours=4), fetch=fetch, sleep=lambda s: None)
+    assert out == {"combos": 1, "trades": 3}
+    assert calls[0]["ticker"] == "C1" and calls[0]["max_ts"] == int((traded + kc.HISTORY_AFTER).timestamp())
+    with conn.cursor() as cur:
+        cur.execute("SELECT trade_id, yes_price::float FROM multisport_kalshi_combo_trades ORDER BY created_time")
+        assert cur.fetchall() == [("t1", 0.65), ("t2", 0.7), ("t3", 0.9)]
+        cur.execute("SELECT trades_through FROM multisport_kalshi_combos")
+        assert cur.fetchone()[0] == traded + kc.HISTORY_AFTER
+    assert kc.collect_history(conn, now=traded + timedelta(hours=5), fetch=fetch, sleep=lambda s: None)["combos"] == 0
