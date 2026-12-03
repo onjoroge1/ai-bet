@@ -44,11 +44,11 @@ FIRST_RUN_LOOKBACK = timedelta(hours=30)
 MAX_PAGES = 150                                    # per run; ~1000 combos a page
 MAX_LEGS = 8                                       # longer combos are lottery tickets with huge leg lists
 SAMPLE_ONE_IN = 4                                  # one NBA night has ~25,000 such combos; a fixed quarter is kept
-KEEP_DAYS = 45
 TRADE_SLICE = timedelta(minutes=20)                # one page (1000) of all Kalshi trades is read at each such mark
 PREGAME_WINDOW = timedelta(hours=3)                # ... when an NBA/NFL game starts within this long after the mark
 LOOKUP_BATCH = 100                                 # tickers per markets request (longer URLs are refused)
-SETTLE_WINDOW = timedelta(days=3)
+SETTLE_WINDOW = timedelta(days=10)   # keep asking for a result this long after the trade
+SETTLE_AFTER = timedelta(hours=2)   # a game cannot finish sooner than this after a pre-game trade
 
 
 def sampled(ticker: str) -> bool:
@@ -220,9 +220,6 @@ def collect(conn, since: Optional[datetime] = None, now: Optional[datetime] = No
             if not markets or not cursor or (settled and max(settled) < since):
                 out["reached_since"] = True
                 break
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM multisport_kalshi_combos WHERE close_time < %s", (now - timedelta(days=KEEP_DAYS),))
-        out["pruned"] = cur.rowcount
     conn.commit()
     return out
 
@@ -296,13 +293,18 @@ def collect_trades(conn, since: Optional[datetime] = None, now: Optional[datetim
 
 def settle(conn, now: Optional[datetime] = None, limit: int = 5000,
            fetch: Optional[Callable[..., requests.Response]] = None, sleep=time.sleep) -> Dict:
-    """Read Kalshi's result for stored combos that have closed but have no result yet, and prune old rows."""
+    """Read Kalshi's result for stored combos traded over 2 hours ago that have no result yet. Rows are never deleted:
+    settled combos are the training set."""
     now = now or datetime.now(timezone.utc)
     fetch = fetch or requests.get
     with conn.cursor() as cur:
+        # By trade time, not close_time: a combo's close_time is a scheduled date days after its games,
+        # and Kalshi settles it as soon as the legs are decided.
         cur.execute("""SELECT ticker FROM multisport_kalshi_combos
-                        WHERE result IS NULL AND close_time < %s AND close_time > %s
-                        ORDER BY close_time DESC LIMIT %s""", (now, now - SETTLE_WINDOW, limit))
+                        WHERE result IS NULL AND COALESCE(trade_time, created_time) < %s
+                          AND COALESCE(trade_time, created_time) > %s
+                        ORDER BY COALESCE(trade_time, created_time) LIMIT %s""",
+                    (now - SETTLE_AFTER, now - SETTLE_WINDOW, limit))
         tickers = [r[0] for r in cur.fetchall()]
     out = {"checked": len(tickers), "settled": 0}
     try:
@@ -318,7 +320,5 @@ def settle(conn, now: Optional[datetime] = None, limit: int = 5000,
                                      FROM (VALUES %s) AS v(ticker, p, vol, r, sv, ts) WHERE c.ticker = v.ticker""",
                            vals, template="(%s, %s::numeric, %s::numeric, %s, %s::numeric, %s::timestamptz)")
             out["settled"] = len(vals)
-        cur.execute("DELETE FROM multisport_kalshi_combos WHERE close_time < %s", (now - timedelta(days=KEEP_DAYS),))
-        out["pruned"] = cur.rowcount
     conn.commit()
     return out

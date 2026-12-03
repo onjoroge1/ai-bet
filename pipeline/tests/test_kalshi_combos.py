@@ -126,7 +126,9 @@ def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn):
     assert kc.slice_marks(conn, T0 - timedelta(minutes=45), T0 + timedelta(hours=3)) == [
         T0 - timedelta(minutes=40) + i * kc.TRADE_SLICE for i in range(5)]
     traded = (T0 - timedelta(minutes=25)).isoformat()
-    open_market = dict(market("KXMVECROSSCATEGORY-C1", [(A, "yes"), (P, "yes")], result=""), settlement_ts=None)
+    # like Kalshi's: the scheduled close is days after the game, though the combo settles when the game ends
+    open_market = dict(market("KXMVECROSSCATEGORY-C1", [(A, "yes"), (P, "yes")], result=""), settlement_ts=None,
+                       close_time=(T0 + timedelta(days=8)).isoformat())
     state = {"markets": [open_market, market("KXMVECROSSCATEGORY-C3", [(A, "yes"), ("KXNHLGAME-26NOV28BOSVAN-BOS", "yes")])]}
     calls = []
 
@@ -152,6 +154,7 @@ def test_collect_trades_samples_pregame_marks_and_settle_fills_results(conn):
                     "FROM multisport_kalshi_combos")
         rows = cur.fetchall()
     assert rows == [(0.65, 9.0, "no", pytest.approx(0.82 * 0.78), None)]  # the earliest sampled trade; legs at trade time
+    assert kc.settle(conn, now=T0 + timedelta(hours=1), fetch=fetch, sleep=lambda s: None)["checked"] == 0  # too soon
     state["markets"] = [market("KXMVECROSSCATEGORY-C1", [(A, "yes"), (P, "yes")], result="yes", price="0.9900")]
     assert kc.settle(conn, now=T0 + timedelta(hours=6), fetch=fetch, sleep=lambda s: None)["settled"] == 1
     with conn.cursor() as cur:
