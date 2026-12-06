@@ -219,16 +219,21 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   `--from D`, backfills settled ones plus Kalshi's hourly candles (`quote_source = 'candle_1h'`, the bid/ask at the
   end of each hour, kept for the 12 h before each market closes). Every Kalshi market's ticker, rules text and
   Kalshi's own settlement (including fair-price settlements) are stored in `multisport_kalshi_markets` (sql/014).
-  `kalshi-combos` (each run) samples Kalshi combos traded before NBA/NFL games: every 20 minutes within 3 h of a
-  start it reads the latest 1000 trades on Kalshi's public trade feed, keeps the combo trades and stores 2-8 leg
-  NBA/NFL combos in `multisport_kalshi_combos` (sql/015, 017): legs, the price paid and when, the result (filled in
-  later), and the product of the legs' own prices from our quotes at that time (NULL when a leg has no quote).
-  Rows are never deleted (settled combos are training data). Rows without `trade_time` came from the settled-market listing, which mostly holds
-  combos made during games.
+  `kalshi-combos` (each run) samples Kalshi combos traded before NBA/NFL games: every 5 minutes within 3 h of a
+  start it reads the latest 2000 trades on Kalshi's public trade feed, keeps the combo trades and stores 2-8 leg
+  NBA/NFL combos in `multisport_kalshi_combos` (sql/015, 017, 018): legs, the price paid and when, the result
+  (filled in later), the product of the legs' own prices from our quotes at that time (NULL when a leg has no
+  quote) and the age of the oldest of those quotes (`leg_quote_age_min`). It then reads each stored combo's own
+  trades by ticker and keeps every one, up to 3 h after the sampled trade, in `multisport_kalshi_combo_trades`
+  (append-only). Nothing is deleted. Rows without `trade_time` came from the settled-market listing, which mostly
+  holds combos made during games; the evaluation ignores them.
   `leg-pairs` (daily, 10 UTC) fits how strongly two legs of one game move together, per pair type, from settled
   Kalshi markets (`prop_analysis/leg_pairs.py`), stores each combo's chance under that model in `pair_prob`
-  (fitted only on games finished before the combo traded) and saves a `leg_pairs` report comparing it with the
-  product of leg prices and the price paid, for combos traded before their first game.
+  (fitted only on games finished before the combo traded) and saves a `leg_pairs` report. The report uses only
+  sampled trade prices and calls a combo pre-game only when every leg maps to a fixture and the trade came before
+  the first start. `market`: price paid against hit rate, with the return of buying Yes or No after Kalshi's
+  taker fee (7% x price x (1 - price)), by number of legs, with ranges that resample nights. `estimates`: the
+  price against the product of leg prices and the pair model on combos with every leg priced.
 * **Common record.** The view `multisport_prop_records` gives one row per quote: sport, game, player or team,
   statistic, threshold, direction (Yes = over), source and book, original market id and rules, quote time,
   Yes and No prices (decimal odds, or Kalshi dollars: Yes = ask, No = 1 - bid), displayed probability, result and

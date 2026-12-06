@@ -181,7 +181,8 @@ def cmd_prop_flags(conn, s: Settings, args) -> Dict:
 
 def cmd_kalshi_combos(conn, s: Settings, args) -> Dict:
     since = datetime.fromisoformat(args.date_from).replace(tzinfo=timezone.utc) if args.date_from else None
-    return {**kalshi_combos.collect_trades(conn, since=since), "settle": kalshi_combos.settle(conn)}
+    return {**kalshi_combos.collect_trades(conn, since=since), "history": kalshi_combos.collect_history(conn),
+            "settle": kalshi_combos.settle(conn)}
 
 
 def cmd_kalshi_props(conn, s: Settings, args) -> Dict:
@@ -300,7 +301,9 @@ def cmd_run(conn, s: Settings, args) -> Dict:
     # prop analysis (research): Kalshi settlements, prop settlement, live estimates; once a day the
     # walk-forward backtest and evaluation report
     for name, fn in (("kalshi_settle", lambda: kalshi_props.settle(conn)),
-                     ("kalshi_combos", lambda: {**kalshi_combos.collect_trades(conn), "settle": kalshi_combos.settle(conn)}),
+                     ("kalshi_combos", lambda: {**kalshi_combos.collect_trades(conn),
+                                                      "history": kalshi_combos.collect_history(conn),
+                                                      "settle": kalshi_combos.settle(conn)}),
                      ("prop_actuals", lambda: prop_records.refresh_actuals(conn)),
                      ("prop_analysis", lambda: {**prop_analysis.live(conn), **prop_analysis.settle_live(conn)})):
         try:
