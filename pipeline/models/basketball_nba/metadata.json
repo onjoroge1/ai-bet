@@ -12,43 +12,43 @@
     0
   ],
   "inner_cv_logloss_sum": {
-    "0": 489.6,
-    "10": 491.0978,
-    "25": 493.1226,
-    "50": 497.1733,
-    "100": 503.709,
-    "200": 512.876
+    "0": 499.8324,
+    "10": 501.1805,
+    "25": 503.4259,
+    "50": 507.3686,
+    "100": 512.4778,
+    "200": 522.6352
   },
   "sport_key": "basketball_nba",
   "features_version": "v3.2",
-  "trained_at": "2026-12-02T07:07:01.892730+00:00",
-  "train_reason": "30 new finished games since last train",
-  "n_samples": 1181,
+  "trained_at": "2026-12-07T23:06:28.680692+00:00",
+  "train_reason": "25 new finished games since last train",
+  "n_samples": 1206,
   "n_samples_from_csv": 0,
   "date_range": [
     "2025-12-02",
-    "2026-12-02"
+    "2026-12-07"
   ],
   "n_folds": 5,
   "oof_metrics": {
-    "accuracy": 0.6898,
-    "logloss": 0.5655,
-    "brier": 0.1924,
-    "market_logloss": 0.5637
+    "accuracy": 0.6886,
+    "logloss": 0.5669,
+    "brier": 0.193,
+    "market_logloss": 0.565
   },
   "edge_gate": {
-    "n": 980,
+    "n": 1005,
     "criterion": "logloss_vs_market",
-    "model_logloss": 0.5655,
-    "market_logloss": 0.5637,
+    "model_logloss": 0.5669,
+    "market_logloss": 0.565,
     "logloss_gain": -0.0018,
-    "brier_model": 0.1924,
-    "brier_market": 0.1917,
-    "model_acc": 0.6898,
-    "favorite_acc": 0.6878,
-    "delta": 0.002,
+    "brier_model": 0.193,
+    "brier_market": 0.1923,
+    "model_acc": 0.6886,
+    "favorite_acc": 0.6856,
+    "delta": 0.003,
     "edge_validated": false,
-    "validation": "temporal OOF log loss 0.5655 vs market 0.5637 (-0.0018, n=980) \u2014 no demonstrated edge over the market"
+    "validation": "temporal OOF log loss 0.5669 vs market 0.5650 (-0.0018, n=1005) \u2014 no demonstrated edge over the market"
   },
   "feature_importance": []
 }
