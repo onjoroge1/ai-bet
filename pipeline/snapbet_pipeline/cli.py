@@ -31,6 +31,8 @@ laptop run exactly the same code:
                                       # thin per-book/Kalshi snapshots of old games (consensus kept)
   snapbet-pipeline status             # row counts + last runs
   snapbet-pipeline report             # settled track record per sport (hit rate, value-bet ROI, CLV)
+  snapbet-pipeline shadow-report [--days N]   # unpublished candidate models graded vs market, close and results
+  snapbet-pipeline shadow-train [--force]     # refit the shadow candidates (train does this when it retrains)
   snapbet-pipeline import-csv --sports americanfootball_nfl --file games.csv [--source name]
                                       # cold-start: finished games (+closing odds) from a CSV
   snapbet-pipeline import-odds-api-history --sports basketball_nba --from 2026-01-01 --to 2026-03-19
@@ -67,6 +69,7 @@ from .prop_analysis import kalshi_combos, kalshi_props, leg_pairs, records as pr
 from .boxscores import collect_boxscores, recent_days
 from .injuries import collect_injuries
 from .train import should_train, train_sport
+from . import shadow
 from .training_sync import sync_training
 
 logger = logging.getLogger("snapbet_pipeline")
@@ -119,6 +122,7 @@ def cmd_train(conn, s: Settings, args) -> Dict:
             out[k] = {"would_train": ok, "reason": reason}
         else:
             out[k] = train_sport(conn, k, s.models_dir, force=args.force)
+            out[k]["shadow"] = _shadow(conn, lambda k=k: shadow.train_shadow(conn, k))
     return out
 
 
@@ -133,12 +137,33 @@ def cmd_predict(conn, s: Settings, args) -> Dict:
                    edge_validated=bool(predictor and predictor.edge_validated),
                    anchor_rounds=(predictor.metadata.get("anchor_rounds") if predictor else None),
                    with_value_bet=sum(1 for p in preds if (p.prediction_data.get("value") or {}).get("value_bet")))
+        res["shadow"] = _shadow(conn, lambda k=k: shadow.score_upcoming(conn, k))
         out[k] = res
     return out
 
 
 def cmd_settle(conn, s: Settings, args) -> Dict:
-    return {k: {"matches": settle_finished(conn, k), "ledger": settle_ledger(conn, k)} for k in s.sports}
+    return {k: {"matches": settle_finished(conn, k), "ledger": settle_ledger(conn, k),
+                "shadow": _shadow(conn, lambda k=k: shadow.settle(conn, k))} for k in s.sports}
+
+
+def _shadow(conn, fn) -> Dict:
+    """Shadow scoring is research: a failure is reported and never blocks publishing."""
+    try:
+        return fn()
+    except Exception as e:
+        conn.rollback()
+        logger.warning("shadow scoring failed: %s", e)
+        return {"status": "error", "error": str(e)}
+
+
+def cmd_shadow_train(conn, s: Settings, args) -> Dict:
+    return {k: shadow.train_shadow(conn, k, force=args.force) for k in s.sports}
+
+
+def cmd_shadow_report(conn, s: Settings, args) -> Dict:
+    """Candidate models graded against the market, the closing line and results."""
+    return {k: shadow.report(conn, k, window_days=args.days) for k in s.sports}
 
 
 def cmd_report(conn, s: Settings, args) -> Dict:
@@ -386,7 +411,7 @@ def cmd_status(conn, s: Settings, args) -> Dict:
 
 COMMANDS = {"migrate": cmd_migrate, "collect": cmd_collect, "kalshi": cmd_kalshi, "results": cmd_results, "sync": cmd_sync,
             "train": cmd_train, "predict": cmd_predict, "settle": cmd_settle, "run": cmd_run,
-            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "leg-pairs": cmd_leg_pairs, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report,
+            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "leg-pairs": cmd_leg_pairs, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report, "shadow-train": cmd_shadow_train, "shadow-report": cmd_shadow_report,
             "import-odds-api-history": cmd_import_odds_api_history}
 
 
@@ -394,7 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="snapbet-pipeline", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=sorted(COMMANDS))
-    p.add_argument("--days", type=int, default=None, help="results: lookback window (steps down to plan limit)")
+    p.add_argument("--days", type=int, default=None, help="results: lookback window (steps down to plan limit); shadow-report: days to grade")
     p.add_argument("--force", action="store_true", help="train: ignore the retrain policy")
     p.add_argument("--backtest", action="store_true", help="prop-analysis: walk-forward past games + evaluation")
     p.add_argument("--dry-run", action="store_true", help="train: only report the policy decision")
