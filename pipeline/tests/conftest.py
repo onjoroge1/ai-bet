@@ -52,7 +52,7 @@ PIPELINE_TABLES = ["multisport_pick_ledger", "multisport_fixtures", "multisport_
                    "multisport_player_prop_consensus", "multisport_prop_results", "multisport_nfl_player_stats",
                    "multisport_kalshi_markets", "multisport_prop_actuals", "multisport_prop_lines", "multisport_prop_estimates",
                    "multisport_prop_reports", "multisport_injuries", "multisport_kalshi_combos",
-                   "multisport_shadow_models", "multisport_shadow_picks"]
+                   "multisport_shadow_models", "multisport_shadow_picks", "multisport_shadow_tickets"]
 
 
 def _db_available() -> bool:

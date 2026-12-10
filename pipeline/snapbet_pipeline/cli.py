@@ -32,6 +32,8 @@ laptop run exactly the same code:
   snapbet-pipeline status             # row counts + last runs
   snapbet-pipeline report             # settled track record per sport (hit rate, value-bet ROI, CLV)
   snapbet-pipeline shadow-report [--days N]   # unpublished candidate models graded vs market, close and results
+  snapbet-pipeline tickets                    # write today's paper combo tickets, grade finished ones (in `run`)
+  snapbet-pipeline ticket-report [--days N]   # combo ticket rules graded on price, closing line and result
   snapbet-pipeline shadow-train [--force]     # refit the shadow candidates (train does this when it retrains)
   snapbet-pipeline import-csv --sports americanfootball_nfl --file games.csv [--source name]
                                       # cold-start: finished games (+closing odds) from a CSV
@@ -70,6 +72,7 @@ from .boxscores import collect_boxscores, recent_days
 from .injuries import collect_injuries
 from .train import should_train, train_sport
 from . import shadow
+from . import tickets
 from .training_sync import sync_training
 
 logger = logging.getLogger("snapbet_pipeline")
@@ -155,6 +158,15 @@ def _shadow(conn, fn) -> Dict:
         conn.rollback()
         logger.warning("shadow scoring failed: %s", e)
         return {"status": "error", "error": str(e)}
+
+
+def cmd_tickets(conn, s: Settings, args) -> Dict:
+    """Write today's paper combo tickets (once per variant) and grade finished ones."""
+    return {"build": tickets.build(conn, s.sports), "settle": tickets.settle(conn)}
+
+
+def cmd_ticket_report(conn, s: Settings, args) -> Dict:
+    return tickets.report(conn, window_days=args.days)
 
 
 def cmd_shadow_train(conn, s: Settings, args) -> Dict:
@@ -349,6 +361,10 @@ def cmd_run(conn, s: Settings, args) -> Dict:
     out["sync"] = _job(conn, "sync", lambda: cmd_sync(conn, s, args))
     out["predict"] = _job(conn, "predict", lambda: cmd_predict(conn, s, args))
     out["settle"] = _job(conn, "settle", lambda: cmd_settle(conn, s, args))
+    try:                                    # research: never fails the run
+        out["tickets"] = _job(conn, "tickets", lambda: cmd_tickets(conn, s, args))
+    except Exception as e:
+        out["tickets"] = {"status": "error", "error": str(e)}
     return out
 
 
@@ -411,7 +427,7 @@ def cmd_status(conn, s: Settings, args) -> Dict:
 
 COMMANDS = {"migrate": cmd_migrate, "collect": cmd_collect, "kalshi": cmd_kalshi, "results": cmd_results, "sync": cmd_sync,
             "train": cmd_train, "predict": cmd_predict, "settle": cmd_settle, "run": cmd_run,
-            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "leg-pairs": cmd_leg_pairs, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report, "shadow-train": cmd_shadow_train, "shadow-report": cmd_shadow_report,
+            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "leg-pairs": cmd_leg_pairs, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report, "shadow-train": cmd_shadow_train, "tickets": cmd_tickets, "ticket-report": cmd_ticket_report, "shadow-report": cmd_shadow_report,
             "import-odds-api-history": cmd_import_odds_api_history}
 
 
@@ -419,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="snapbet-pipeline", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=sorted(COMMANDS))
-    p.add_argument("--days", type=int, default=None, help="results: lookback window (steps down to plan limit); shadow-report: days to grade")
+    p.add_argument("--days", type=int, default=None, help="results: lookback window (steps down to plan limit); shadow-report/ticket-report: days to grade")
     p.add_argument("--force", action="store_true", help="train: ignore the retrain policy")
     p.add_argument("--backtest", action="store_true", help="prop-analysis: walk-forward past games + evaluation")
     p.add_argument("--dry-run", action="store_true", help="train: only report the policy decision")
