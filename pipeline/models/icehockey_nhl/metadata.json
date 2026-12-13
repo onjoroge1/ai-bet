@@ -12,43 +12,43 @@
     0
   ],
   "inner_cv_logloss_sum": {
-    "0": 538.8082,
-    "10": 539.3935,
-    "25": 540.2598,
-    "50": 540.8113,
-    "100": 543.7322,
-    "200": 548.7144
+    "0": 546.966,
+    "10": 547.7566,
+    "25": 547.9279,
+    "50": 548.8643,
+    "100": 551.4471,
+    "200": 557.0091
   },
   "sport_key": "icehockey_nhl",
   "features_version": "v3.2",
-  "trained_at": "2026-12-10T00:15:19.216761+00:00",
-  "train_reason": "39 new finished games since last train",
-  "n_samples": 1085,
+  "trained_at": "2026-12-13T01:23:05.168033+00:00",
+  "train_reason": "22 new finished games since last train",
+  "n_samples": 1107,
   "n_samples_from_csv": 0,
   "date_range": [
     "2026-01-01",
-    "2026-12-09"
+    "2026-12-12"
   ],
   "n_folds": 5,
   "oof_metrics": {
-    "accuracy": 0.6022,
-    "logloss": 0.6601,
-    "brier": 0.2339,
-    "market_logloss": 0.6601
+    "accuracy": 0.6054,
+    "logloss": 0.6584,
+    "brier": 0.2331,
+    "market_logloss": 0.6584
   },
   "edge_gate": {
-    "n": 900,
+    "n": 920,
     "criterion": "logloss_vs_market",
-    "model_logloss": 0.6601,
-    "market_logloss": 0.6601,
+    "model_logloss": 0.6584,
+    "market_logloss": 0.6584,
     "logloss_gain": 0.0,
-    "brier_model": 0.2339,
-    "brier_market": 0.2339,
-    "model_acc": 0.6022,
-    "favorite_acc": 0.6022,
+    "brier_model": 0.2331,
+    "brier_market": 0.2331,
+    "model_acc": 0.6054,
+    "favorite_acc": 0.6054,
     "delta": 0.0,
     "edge_validated": false,
-    "validation": "temporal OOF log loss 0.6601 vs market 0.6601 (+0.0000, n=900) \u2014 no demonstrated edge over the market"
+    "validation": "temporal OOF log loss 0.6584 vs market 0.6584 (+0.0000, n=920) \u2014 no demonstrated edge over the market"
   },
   "feature_importance": []
 }
