@@ -1,0 +1,37 @@
+name: pipeline-daily-analysis
+
+# Slow daily research (walk-forward prop backtest + report, leg-pair model). Its own workflow and group,
+# so it neither delays nor breaks pipeline-hourly. Several slots because GitHub drops scheduled runs;
+# the command skips itself when both jobs already succeeded in the last 18 hours.
+on:
+  schedule:
+    - cron: "7,37 10,14 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: snapbet-daily-analysis
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: pipeline
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/pyproject.toml
+      - run: pip install -e .
+      - name: backtest, report and leg-pair model
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PIPELINE_SPORTS: ${{ vars.PIPELINE_SPORTS }}
+        run: snapbet-pipeline daily-analysis

@@ -174,6 +174,8 @@ Each costs about 3 Odds API credits per hourly run. An explicit `--sports` list 
 * `snapbet-pipeline props` (in `run`): NBA player points, rebounds, assists and threes, and NFL passing, rushing
   and receiving yards, receptions and anytime touchdown, from every US book via The Odds API event-odds endpoint.
   Each game is pulled **once**, in the run that falls 30-90 minutes before start (close to the closing line).
+  When runs become rare the window grows to cover a gap as long as the last one (up to 8 h), because a missed game
+  is never pulled again.
   Cost: 4 credits per NBA game (~30 a night), 5 per NFL game (~70 a week). Anytime TD "Yes"/"No" is stored as
   Over/Under 0.5. Over and Under are stored in one
   row per book x market x player x line (`multisport_player_props`).
@@ -227,7 +229,7 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   trades by ticker and keeps every one, up to 3 h after the sampled trade, in `multisport_kalshi_combo_trades`
   (append-only). Nothing is deleted. Rows without `trade_time` came from the settled-market listing, which mostly
   holds combos made during games; the evaluation ignores them.
-  `leg-pairs` (daily, 10 UTC) fits how strongly two legs of one game move together, per pair type, from settled
+  `leg-pairs` (daily, in `daily-analysis`) fits how strongly two legs of one game move together, per pair type, from settled
   Kalshi markets (`prop_analysis/leg_pairs.py`), stores each combo's chance under that model in `pair_prob`
   (fitted only on games finished before the combo traded) and saves a `leg_pairs` report. The report uses only
   sampled trade prices and calls a combo pre-game only when every leg maps to a fixture and the trade came before
@@ -248,7 +250,7 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
 * **Pricing** (`pricing.py`). EV per $1 at the executable price: books' decimal odds (margin included); Kalshi ask
   plus the taker fee `ceil(0.07 x C x P x (1-P))` per order, spread over a 100-contract order. Break-even
   probability and the worst price that still breaks even are shown next to the displayed probability.
-* **Walk-forward** (`prop-analysis --backtest`, also daily at 10 UTC in `run`). Games on date D are predicted by
+* **Walk-forward** (`prop-analysis --backtest`, also daily in `daily-analysis`). Games on date D are predicted by
   models fit only on games before D; player props at the sportsbook pull time (or 60 min before tip), team
   markets 60 min before tip; quotes recorded at or before that time; teammates out from injury reports seen
   before it. `evaluate.py` reports, per sport and family, log loss/Brier against the market's displayed
@@ -261,6 +263,24 @@ Admin pages: `/admin/props` (sortable list of every priced line, plus the latest
   training games), compared with multiplying the marginals; no combo prices are collected, so no combo EV.
 * **Live** (`prop-analysis`, in every `run`): estimates and priced lines for games in the next 36 h, keeping a
   history of each estimate and the market's main-line price per run; lines settle after the game.
+
+## Paper combos of player props: `prop-tickets`
+
+`snapbet-pipeline prop-tickets` (in `run`) writes four unpublished NBA prop tickets a day and grades them in the same
+table and report as the game tickets (`ticket-report`): 2 and 3 legs, chosen either by **price** (`props2_price`,
+`props3_price`) or by **recent average** (`props2_last10`, `props3_last10`). All legs of a ticket are at one book and
+from different games.
+
+* *Price*: a leg qualifies when one book pays at least what the leg is worth, where worth is the average of the no-vig
+  median of 3+ other books and Kalshi's mid price at that moment. No Kalshi price, no leg.
+* *Recent average*: a leg qualifies when it landed in at least 70% of the player's last 10 games.
+
+Measured on 263 NBA games, Nov 13 - Dec 23, 2026, before this was built: main-line props that had landed in 8+ of the
+last 10 games were priced at 54.5%, hit 52.9% and lost 6.9% at the best price (1,747 props, 95% range -11.6% to -2.4%).
+Legs with a non-negative price gap were worth 1.5% more than their cost at Kalshi's last price before the start (740
+props, 95% range +1.1% to +1.8%); their actual results were +2.6%, inside the noise. About 60 rules and thresholds were
+looked at, so treat this as a candidate, not an edge: judge it by `closing_line_value` and the result after 100 tickets.
+Random two-leg and three-leg prop combos at one book returned -12.9% and -17.9%.
 
 ## Injury reports (research)
 
@@ -358,6 +378,7 @@ See `.github/workflows/pipeline-*.yml`:
 |---|---|---|
 | `pipeline-hourly` | `17,37,57 * * * *` | `run` (collect, kalshi, props, regulation, injuries, results, boxscores, sync, predict, settle). GitHub drops many scheduled runs, so there are 3 slots; odds are pulled only if the last pull is 50+ min old (`--min-collect-gap`), except a near-close re-pull for sports with a game starting within 45 min |
 | `pipeline-ai-research` | `47 * * * *` | `research` + `research-score` (needs `ANTHROPIC_API_KEY`) |
+| `pipeline-daily-analysis` | `7,37 10,14 * * *` UTC | `daily-analysis` (prop backtest + report, leg-pair model); skips itself when it already ran today. Separate from the hourly run on purpose: inside it, Neon closed the connection during the long calculation and the rest of that run failed |
 | `pipeline-nightly-train` | `23 9 * * *` UTC | `sync` + `train`, commits `pipeline/models/` if changed |
 | `pipeline-backfill` | manual | `results --days N --ignore-season` |
 

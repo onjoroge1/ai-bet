@@ -33,6 +33,8 @@ laptop run exactly the same code:
   snapbet-pipeline report             # settled track record per sport (hit rate, value-bet ROI, CLV)
   snapbet-pipeline shadow-report [--days N]   # unpublished candidate models graded vs market, close and results
   snapbet-pipeline tickets                    # write today's paper combo tickets, grade finished ones (in `run`)
+  snapbet-pipeline prop-tickets               # the same for combos of NBA player props (in `run`)
+  snapbet-pipeline daily-analysis [--force]   # slow daily research: prop backtest + report, leg-pair model
   snapbet-pipeline ticket-report [--days N]   # combo ticket rules graded on price, closing line and result
   snapbet-pipeline shadow-train [--force]     # refit the shadow candidates (train does this when it retrains)
   snapbet-pipeline import-csv --sports americanfootball_nfl --file games.csv [--source name]
@@ -72,7 +74,7 @@ from .boxscores import collect_boxscores, recent_days
 from .injuries import collect_injuries
 from .train import should_train, train_sport
 from . import shadow
-from . import tickets
+from . import prop_tickets, tickets
 from .training_sync import sync_training
 
 logger = logging.getLogger("snapbet_pipeline")
@@ -89,8 +91,11 @@ def _job(conn, name: str, fn) -> Dict:
         db.log_run(conn, name, "ok", started, metrics=result)
         return result
     except Exception as e:
-        conn.rollback()
-        db.log_run(conn, name, "error", started, error=str(e))
+        try:                              # on a dead connection neither works; the original error must survive
+            conn.rollback()
+            db.log_run(conn, name, "error", started, error=str(e))
+        except Exception as log_error:
+            logger.warning("could not record the failure of %s: %s", name, log_error)
         raise
 
 
@@ -163,6 +168,37 @@ def _shadow(conn, fn) -> Dict:
 def cmd_tickets(conn, s: Settings, args) -> Dict:
     """Write today's paper combo tickets (once per variant) and grade finished ones."""
     return {"build": tickets.build(conn, s.sports), "settle": tickets.settle(conn)}
+
+
+def cmd_prop_tickets(conn, s: Settings, args) -> Dict:
+    """Write today's paper combos of player props (once per variant) and grade finished ones."""
+    return {"build": prop_tickets.build(conn), "settle": prop_tickets.settle(conn)}
+
+
+def cmd_daily_analysis(conn, s: Settings, args) -> Dict:
+    """The slow daily research jobs (walk-forward backtest + report, leg-pair model). Each runs on its own
+    connection, and one failing never stops the other. Skipped when both already ran in the last 18 hours."""
+    jobs = (("prop_backtest", lambda c: {**prop_analysis.backtest(c),
+                                         "report_id": prop_analysis.report(c).get("report_id")}),
+            ("leg_pairs", lambda c: {k: v for k, v in leg_pairs.run(c).items()
+                                     if k in ("report_id", "games", "scored")}))
+    out: Dict = {}
+    for name, fn in jobs:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT 1 FROM multisport_pipeline_runs WHERE job = %s AND status = 'ok'
+                              AND started_at > now() - interval '18 hours' LIMIT 1""", (name,))
+            done = cur.fetchone() is not None
+        conn.commit()
+        if done and not args.force:
+            out[name] = {"status": "skipped", "reason": "ran in the last 18 hours"}
+            continue
+        try:
+            with db.analysis_connection(s.database_url) as c:
+                out[name] = _job(c, name, lambda: fn(c))
+        except Exception as e:
+            logger.exception("%s failed", name)
+            out[name] = {"status": "error", "error": str(e)}
+    return out
 
 
 def cmd_ticket_report(conn, s: Settings, args) -> Dict:
@@ -335,8 +371,8 @@ def cmd_run(conn, s: Settings, args) -> Dict:
         out["prop_results"] = _job(conn, "prop_results", lambda: prop_results.refresh(conn))
     except Exception as e:
         out["prop_results"] = {"status": "error", "error": str(e)}
-    # prop analysis (research): Kalshi settlements, prop settlement, live estimates; once a day the
-    # walk-forward backtest and evaluation report
+    # prop analysis (research): Kalshi settlements, prop settlement, live estimates. The slow daily backtest
+    # and leg-pair fit run in their own workflow (`daily-analysis`), so they cannot hold up or break this one.
     for name, fn in (("kalshi_settle", lambda: kalshi_props.settle(conn)),
                      ("kalshi_combos", lambda: {**kalshi_combos.collect_trades(conn),
                                                       "history": kalshi_combos.collect_history(conn),
@@ -347,17 +383,6 @@ def cmd_run(conn, s: Settings, args) -> Dict:
             out[name] = _job(conn, name, fn)
         except Exception as e:
             out[name] = {"status": "error", "error": str(e)}
-    if datetime.now(timezone.utc).hour == 10:
-        try:
-            out["prop_backtest"] = _job(conn, "prop_backtest", lambda: {
-                **prop_analysis.backtest(conn), "report_id": prop_analysis.report(conn).get("report_id")})
-        except Exception as e:
-            out["prop_backtest"] = {"status": "error", "error": str(e)}
-        try:
-            out["leg_pairs"] = _job(conn, "leg_pairs", lambda: {
-                k: v for k, v in leg_pairs.run(conn).items() if k in ("report_id", "games", "scored")})
-        except Exception as e:
-            out["leg_pairs"] = {"status": "error", "error": str(e)}
     out["sync"] = _job(conn, "sync", lambda: cmd_sync(conn, s, args))
     out["predict"] = _job(conn, "predict", lambda: cmd_predict(conn, s, args))
     out["settle"] = _job(conn, "settle", lambda: cmd_settle(conn, s, args))
@@ -365,6 +390,10 @@ def cmd_run(conn, s: Settings, args) -> Dict:
         out["tickets"] = _job(conn, "tickets", lambda: cmd_tickets(conn, s, args))
     except Exception as e:
         out["tickets"] = {"status": "error", "error": str(e)}
+    try:
+        out["prop_tickets"] = _job(conn, "prop_tickets", lambda: cmd_prop_tickets(conn, s, args))
+    except Exception as e:
+        out["prop_tickets"] = {"status": "error", "error": str(e)}
     return out
 
 
@@ -427,7 +456,7 @@ def cmd_status(conn, s: Settings, args) -> Dict:
 
 COMMANDS = {"migrate": cmd_migrate, "collect": cmd_collect, "kalshi": cmd_kalshi, "results": cmd_results, "sync": cmd_sync,
             "train": cmd_train, "predict": cmd_predict, "settle": cmd_settle, "run": cmd_run,
-            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "leg-pairs": cmd_leg_pairs, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report, "shadow-train": cmd_shadow_train, "tickets": cmd_tickets, "ticket-report": cmd_ticket_report, "shadow-report": cmd_shadow_report,
+            "status": cmd_status, "prune": cmd_prune, "props": cmd_props, "prop-flags": cmd_prop_flags, "prop-results": cmd_prop_results, "kalshi-props": cmd_kalshi_props, "kalshi-combos": cmd_kalshi_combos, "leg-pairs": cmd_leg_pairs, "prop-analysis": cmd_prop_analysis, "boxscores": cmd_boxscores, "injuries": cmd_injuries, "research": cmd_research, "regulation": cmd_regulation, "picks": cmd_picks, "research-score": cmd_research_score, "import-csv": cmd_import_csv, "report": cmd_report, "shadow-train": cmd_shadow_train, "tickets": cmd_tickets, "prop-tickets": cmd_prop_tickets, "daily-analysis": cmd_daily_analysis, "ticket-report": cmd_ticket_report, "shadow-report": cmd_shadow_report,
             "import-odds-api-history": cmd_import_odds_api_history}
 
 
@@ -436,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=sorted(COMMANDS))
     p.add_argument("--days", type=int, default=None, help="results: lookback window (steps down to plan limit); shadow-report/ticket-report: days to grade")
-    p.add_argument("--force", action="store_true", help="train: ignore the retrain policy")
+    p.add_argument("--force", action="store_true", help="train: ignore the retrain policy; daily-analysis: run even if it ran today")
     p.add_argument("--backtest", action="store_true", help="prop-analysis: walk-forward past games + evaluation")
     p.add_argument("--dry-run", action="store_true", help="train: only report the policy decision")
     p.add_argument("--odds-api-scores", action="store_true", help="results: use paid Odds API /scores instead of ESPN")
@@ -483,7 +512,7 @@ def main(argv=None) -> int:
         if args.command != "migrate":
             db.migrate(conn)  # idempotent; keeps schema current on every run
         fn = COMMANDS[args.command]
-        if args.command in ("run", "migrate", "status"):
+        if args.command in ("run", "migrate", "status", "daily-analysis"):
             result = fn(conn, s, args)
         else:
             result = _job(conn, args.command, lambda: fn(conn, s, args))

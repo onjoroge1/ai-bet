@@ -18,7 +18,8 @@ once per US/Eastern day and variant, from 10:00 ET on, from games that have not
 started, and never changed afterwards.
 
 Same-game combos are not graded here: a book sets those prices itself and we do
-not collect them, so there is no price to grade against.
+not collect them, so there is no price to grade against. Tickets made of player props
+live in the same table and report; see prop_tickets.py.
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import picks as picks_mod
+from . import picks as picks_mod, prop_tickets
 from .ledger import _closing_snapshot
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,8 @@ def build(conn, sport_keys: Iterable[str], now: Optional[datetime] = None, day: 
 def settle(conn) -> Dict[str, int]:
     """Grade tickets whose every leg is final."""
     with conn.cursor() as cur:
-        cur.execute("SELECT id, legs, price::float FROM multisport_shadow_tickets WHERE settled_at IS NULL")
+        cur.execute("""SELECT id, legs, price::float FROM multisport_shadow_tickets
+                        WHERE settled_at IS NULL AND variant = ANY(%s)""", ([v[0] for v in variants()],))
         open_tickets = cur.fetchall()
         settled = 0
         for tid, legs, price in open_tickets:
@@ -184,7 +186,8 @@ def grade(rows: Sequence[Tuple[float, float, Optional[float], bool, float]]) -> 
 
 def report(conn, window_days: Optional[int] = None) -> Dict:
     sql = """SELECT variant, fair_prob::float, cost::float, clv::float, won, pnl_1u::float
-               FROM multisport_shadow_tickets WHERE settled_at IS NOT NULL"""
+               FROM multisport_shadow_tickets
+              WHERE settled_at IS NOT NULL AND won IS NOT NULL"""        # won NULL = every leg was void
     params: List = []
     if window_days:
         sql += " AND ticket_date >= %s"
@@ -198,4 +201,4 @@ def report(conn, window_days: Optional[int] = None) -> Dict:
     by: Dict[str, List] = {}
     for r in rows:
         by.setdefault(r[0], []).append(r[1:])
-    return {name: {**grade(by.get(name, [])), "open": open_by.get(name, {"n": 0})} for name, _, _ in variants()}
+    return {name: {**grade(by.get(name, [])), "open": open_by.get(name, {"n": 0})} for name, _, _ in variants() + prop_tickets.variants()}

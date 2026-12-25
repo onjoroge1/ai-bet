@@ -1,7 +1,8 @@
 """Player prop lines (The Odds API event odds) -> multisport_player_props.
 
 Each game is pulled ONCE, in the hourly run that falls PULL_WINDOW before tip-off
-(normally 30-90 minutes out), so the stored line is close to the closing line.
+(normally 30-90 minutes out), so the stored line is close to the closing line. When runs
+become rare the window grows to match the last gap (`pull_window`): an early price beats none.
 Cost: 1 credit per market per region per game (NBA 4 markets = 4 credits a game, ~28
 a night; NFL 5 markets = 5 credits a game, ~70 a week). The free /events endpoint finds
 the games. Yes/No markets (anytime TD) are stored as Over/Under 0.5.
@@ -26,6 +27,7 @@ PROP_MARKETS: Dict[str, Tuple[str, ...]] = {
 }
 YES_NO = {"yes": "over", "no": "under"}  # e.g. anytime TD: "Yes" = over 0.5 touchdowns
 PULL_WINDOW = timedelta(minutes=90)
+MAX_WINDOW = timedelta(hours=8)          # books rarely post player props much earlier than this
 
 
 def _ts(v: Optional[str]) -> Optional[datetime]:
@@ -63,9 +65,27 @@ def due_events(events: List[Dict], already: set, now: datetime, window: timedelt
     return sorted(out, key=lambda e: e["commence_time"])
 
 
+def pull_window(since_last_run: Optional[timedelta]) -> timedelta:
+    """How far ahead of a start props are pulled. Normally PULL_WINDOW; when the scheduler has gone quiet, far
+    enough to cover a gap as long as the last one, because a game missed here is never pulled again. It cannot
+    foresee the first long gap: when runs fell from two an hour to one in six hours on Dec 23, 2026, that night's
+    12 missed NBA games would still have been missed, the missed games of Dec 24 and 25 would not."""
+    if since_last_run is None or since_last_run <= PULL_WINDOW - timedelta(minutes=30):
+        return PULL_WINDOW
+    return min(max(PULL_WINDOW, since_last_run + timedelta(minutes=30)), MAX_WINDOW)
+
+
+def since_last_props_run(conn, now: datetime) -> Optional[timedelta]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT MAX(started_at) FROM multisport_pipeline_runs WHERE job = 'props' AND started_at < %s", (now,))
+        last = cur.fetchone()[0]
+    return now - last if last else None
+
+
 def collect_props(conn, client: OddsApiClient, sport_keys: Iterable[str], now: Optional[datetime] = None,
-                  max_credits: Optional[int] = None, window: timedelta = PULL_WINDOW) -> Dict:
+                  max_credits: Optional[int] = None, window: Optional[timedelta] = None) -> Dict:
     now = now or datetime.now(timezone.utc)
+    window = window or pull_window(since_last_props_run(conn, now))
     out: Dict = {}
     spent = 0
     for key in sport_keys:
@@ -107,5 +127,6 @@ def collect_props(conn, client: OddsApiClient, sport_keys: Iterable[str], now: O
             stats.update(status="error", error=str(e))
         out[key] = stats
     out["_credits_spent_estimate"] = spent
+    out["_window_min"] = round(window.total_seconds() / 60)
     out["_quota"] = client.quota()
     return out
