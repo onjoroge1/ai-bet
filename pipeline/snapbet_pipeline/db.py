@@ -25,6 +25,21 @@ def connect(database_url: str):
 
 
 @contextmanager
+def analysis_connection(database_url: str) -> Iterator[Any]:
+    """A connection for jobs that read, compute for minutes, then write: every statement is its own transaction.
+    Neon closes a session that sits inside a transaction for 5 minutes (idle_in_transaction_session_timeout =
+    300000); that killed the daily backtest and everything after it. An open transaction would also hold locks
+    that `migrate`, which every other run starts with, has to wait for. The price: a write that fails half-way
+    is not undone, which is fine for backtest rows that the next daily run replaces."""
+    conn = connect(database_url)
+    conn.autocommit = True
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
 def connection(database_url: str) -> Iterator[Any]:
     conn = connect(database_url)
     try:

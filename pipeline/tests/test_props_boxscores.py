@@ -1,7 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
 
 from snapbet_pipeline.boxscores import collect_boxscores, parse_summary
-from snapbet_pipeline.props import collect_props, due_events, parse_event_props
+from snapbet_pipeline.props import MAX_WINDOW, PULL_WINDOW, collect_props, due_events, parse_event_props, pull_window
 
 NOW = datetime(2026, 11, 13, 23, 17, tzinfo=timezone.utc)
 NO_SLEEP = lambda s: None
@@ -133,3 +133,26 @@ def test_collect_boxscores_stores_final_games_once_and_links_fixture(conn):
     with conn.cursor() as cur:
         cur.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE event_id = 'odds-ev') FROM multisport_player_boxscores")
         assert cur.fetchone() == (3, 3)
+
+
+def test_pull_window_grows_only_when_runs_are_rare():
+    assert pull_window(None) == PULL_WINDOW and pull_window(timedelta(minutes=30)) == PULL_WINDOW
+    assert pull_window(timedelta(minutes=55)) == PULL_WINDOW               # the usual worst gap
+    # Dec 23-24, 2026: runs fell to one in ~6 hours and 12 of 15 NBA games were never pulled
+    assert pull_window(timedelta(hours=6)) == timedelta(hours=6, minutes=30)
+    assert pull_window(timedelta(days=2)) == MAX_WINDOW
+    tip = (NOW + timedelta(hours=5)).isoformat().replace("+00:00", "Z")
+    assert due_events([{"id": "x", "commence_time": tip}], set(), NOW, pull_window(timedelta(hours=6)))
+
+
+def test_pull_window_covers_the_real_gaps_of_christmas_2026():
+    """Real run times and starts: every NBA/NFL game after the first long gap is due in some earlier run."""
+    at = lambda s: datetime.fromisoformat(f"2026-12-{s}:00+00:00")
+    runs = [at(x) for x in ("24T02:54", "24T09:34", "24T16:49", "24T21:42", "25T01:57", "25T08:28", "25T15:57")]
+    starts = [at(x) for x in ("25T01:16", "25T17:00", "25T18:00", "25T19:30", "25T21:30", "25T22:00")]
+    evs = [{"id": s.isoformat(), "commence_time": s.isoformat()} for s in starts]
+    old, new = set(), set()
+    for prev, now in zip(runs, runs[1:]):
+        old |= {e["id"] for e in due_events(evs, old, now)}
+        new |= {e["id"] for e in due_events(evs, new, now, pull_window(now - prev))}
+    assert len(old) == 1 and len(new) == len(starts)
